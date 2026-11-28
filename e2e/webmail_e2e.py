@@ -337,7 +337,8 @@ def keeping(s, inbox):
     old = (
         b"From: a@b.c\r\nTo: test@local.test\r\nSubject: keep-old\r\nMessage-ID: <keep-old@e2e>\r\nMIME-Version: 1.0\r\n"
         b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nold text\r\n"
-        b"--b\r\nContent-Type: application/pdf; name=old.pdf\r\nContent-Disposition: attachment; filename=old.pdf\r\n"
+        # Sent as octet-stream, as some senders do: downloaded as a PDF all the same.
+        b"--b\r\nContent-Type: application/octet-stream; name=old.pdf\r\nContent-Disposition: attachment; filename=old.pdf\r\n"
         b"Content-Transfer-Encoding: base64\r\n\r\n" + base64.encodebytes(pdf).replace(b"\n", b"\r\n") + b"--b--\r\n"
     )
     g = gm_imap("test")
@@ -348,6 +349,9 @@ def keeping(s, inbox):
     view = lambda: s.get(f"{WEB}/msg/{rows(s, inbox)['keep-old']}").text
     att = lambda: re.search(r'href="(/msg/\d+/att/\d+)">📎 old.pdf', view())
     check(att() and s.get(f"{WEB}{att().group(1)}").content == pdf, "with its attachment")
+    r = s.get(f"{WEB}{att().group(1)}")
+    check(r.headers["Content-Type"] == "application/pdf" and r.headers["Content-Disposition"].startswith('attachment; filename="old.pdf"'),
+          f"downloaded as a PDF, under its name, though sent as octet-stream: {r.headers}")
     check('action="/mail/accounts/test/keep"' in s.get(f"{WEB}/mail/accounts/test").text, "the account's page says what it keeps")
     check(re.search(r"\d+ messages kept here \(\d+ (KB|MB)\)", s.get(f"{WEB}/mail/status").json()["test"]), "and the Mail page what it takes")
 

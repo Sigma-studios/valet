@@ -21,6 +21,7 @@ import android.text.InputType;
 import android.view.WindowInsets;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -31,6 +32,11 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+
+import java.net.URLDecoder;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * valet's own site, in a window of its own: mail, calendar, settings are the
@@ -164,14 +170,47 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Saved under the name valet gives, with its type, so the Downloads app
+     * opens it. (URLUtil.guessFileName alone turned "a.pdf" sent as
+     * application/octet-stream into "a.bin", and misses filename*=.)
+     */
     private void download(String url, String agent, String disposition, String mime) {
+        String name = fileName(disposition);
+        if (name == null) name = URLUtil.guessFileName(url, disposition, null);
+        int dot = name.lastIndexOf('.');
+        String byExt = dot > 0 ? MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(Locale.ROOT)) : null;
+        if (mime != null) mime = mime.split(";")[0].trim();
+        if (byExt != null && (mime == null || mime.isEmpty() || mime.equals("application/octet-stream"))) mime = byExt;
         DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
         r.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
         r.addRequestHeader("User-Agent", agent);
+        if (mime != null && !mime.isEmpty()) r.setMimeType(mime);
+        r.setTitle(name);
         r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-        r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(url, disposition, mime));
+        r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
         getSystemService(DownloadManager.class).enqueue(r);
-        Toast.makeText(this, "Downloading…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Downloading " + name, Toast.LENGTH_SHORT).show();
+    }
+
+    /** The name in a Content-Disposition: filename*=UTF-8''… first, else filename="…"; null if none. */
+    static String fileName(String disposition) {
+        if (disposition == null) return null;
+        String name = null;
+        Matcher star = Pattern.compile("filename\\*\\s*=\\s*([\\w-]+)'[^']*'([^;\\s]+)", Pattern.CASE_INSENSITIVE).matcher(disposition);
+        if (star.find()) {
+            try {
+                name = URLDecoder.decode(star.group(2).replace("+", "%2B"), star.group(1));
+            } catch (Exception ignored) {
+            }
+        }
+        if (name == null) {
+            Matcher plain = Pattern.compile("filename\\s*=\\s*(?:\"([^\"]*)\"|([^;\\s]+))", Pattern.CASE_INSENSITIVE).matcher(disposition);
+            if (plain.find()) name = plain.group(1) != null ? plain.group(1) : plain.group(2);
+        }
+        if (name == null) return null;
+        name = name.replaceAll("[/\\\\:*?\"<>|\\p{Cntrl}]", "_").trim();
+        return name.isEmpty() || name.startsWith(".") ? null : name;
     }
 
     @Override
@@ -241,7 +280,7 @@ public class MainActivity extends Activity {
             CookieManager.getInstance().flush();
             // Logged in, and maybe changed patterns or events: alarms follow.
             if (url != null && !url.contains("/login")) {
-                Alarms.refreshSoon(MainActivity.this, url.contains("/patterns") || url.contains("/calendar"));
+                Alarms.refreshSoon(MainActivity.this, url.contains("/patterns") || url.contains("/calendar") || url.contains("/alarm-screen"));
                 Mail.firstLook(MainActivity.this);
             }
         }

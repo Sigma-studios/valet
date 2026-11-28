@@ -1861,20 +1861,73 @@ fn cid_links(html: &str, id: i64) -> String {
     out
 }
 
+/// File types by extension, both ways: senders often say `application/octet-stream`
+/// for a PDF, and a file saved without its extension doesn't open.
+const FILE_TYPES: &[(&str, &str)] = &[
+    ("pdf", "application/pdf"),
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("heic", "image/heic"),
+    ("svg", "image/svg+xml"),
+    ("txt", "text/plain"),
+    ("csv", "text/csv"),
+    ("html", "text/html"),
+    ("htm", "text/html"),
+    ("ics", "text/calendar"),
+    ("vcf", "text/vcard"),
+    ("eml", "message/rfc822"),
+    ("zip", "application/zip"),
+    ("doc", "application/msword"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("xls", "application/vnd.ms-excel"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("ppt", "application/vnd.ms-powerpoint"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ("odt", "application/vnd.oasis.opendocument.text"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("mp3", "audio/mpeg"),
+    ("m4a", "audio/mp4"),
+    ("mp4", "video/mp4"),
+    ("mov", "video/quicktime"),
+];
+
+/// The type to send a file as, and the name to save it under: the type
+/// it says, or its extension's when it says none worth having; a name
+/// with no extension gets its type's.
+fn file_type(ctype: Option<String>, name: &str) -> (String, String) {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && !e.contains(' '));
+    let from_ext = ext.as_deref().and_then(|e| FILE_TYPES.iter().find(|(x, _)| *x == e)).map(|(_, t)| t.to_string());
+    let ctype = match ctype {
+        Some(t) if !matches!(t.as_str(), "application/octet-stream" | "application/x-download" | "application/download" | "binary/octet-stream") => t,
+        _ => from_ext.unwrap_or_else(|| "application/octet-stream".into()),
+    };
+    let name = match ext {
+        Some(_) => name.to_string(),
+        None => match FILE_TYPES.iter().find(|(_, t)| *t == ctype) {
+            Some((x, _)) => format!("{name}.{x}"),
+            None => name.to_string(),
+        },
+    };
+    (ctype, name)
+}
+
 fn part_response(p: &mail_parser::MessagePart, download: bool) -> Response {
     use mail_parser::MimeHeaders;
-    let ctype = p
-        .content_type()
-        .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
-        .unwrap_or_else(|| "application/octet-stream".into());
-    let name = p.attachment_name().unwrap_or("attachment").replace(['"', '\\', '\r', '\n'], "_");
+    let ctype = p.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase());
+    let name = p.attachment_name().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("attachment").replace(['"', '\\', '\r', '\n', '/'], "_");
+    // The real type, even to save it: the phone or browser opens the file after by it.
+    let (ctype, name) = file_type(ctype, &name);
     let mut b = Response::builder()
-        .header(header::CONTENT_TYPE, if download { "application/octet-stream".to_string() } else { ctype })
+        .header(header::CONTENT_TYPE, ctype)
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", "sandbox; default-src 'none'");
     if download {
         let enc = percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
-        b = b.header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"; filename*=UTF-8''{enc}"));
+        let ascii: String = name.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '_' }).collect();
+        b = b.header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{enc}"));
     }
     b.body(Body::from(p.contents().to_vec())).unwrap()
 }
@@ -3603,6 +3656,28 @@ mod tests {
         assert_eq!(prefixed("Re:", "re: hi"), "re: hi");
         assert_eq!(prefixed("Re:", "hi"), "Re: hi");
         assert_eq!(human_size(2048), "2 KB");
+    }
+
+    #[test]
+    fn attachments_keep_their_type() {
+        let t = |c: Option<&str>, n: &str| file_type(c.map(String::from), n);
+        // A PDF sent as octet-stream is sent as a PDF, and keeps its name.
+        assert_eq!(t(Some("application/octet-stream"), "Facture 12.PDF"), ("application/pdf".into(), "Facture 12.PDF".into()));
+        assert_eq!(t(None, "a.pdf"), ("application/pdf".into(), "a.pdf".into()));
+        assert_eq!(t(Some("application/pdf"), "a.pdf"), ("application/pdf".into(), "a.pdf".into()));
+        // A name without an extension gets its type's.
+        assert_eq!(t(Some("application/pdf"), "attachment"), ("application/pdf".into(), "attachment.pdf".into()));
+        assert_eq!(t(Some("application/octet-stream"), "data.xyz"), ("application/octet-stream".into(), "data.xyz".into()));
+        assert_eq!(t(Some("application/x-foo"), "notes"), ("application/x-foo".into(), "notes".into()));
+    }
+
+    #[test]
+    fn downloads_say_the_real_type() {
+        let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/octet-stream; name=\"=?utf-8?q?Re=C3=A7u?=.pdf\"\r\nContent-Disposition: attachment\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b--\r\n";
+        let m = parse(raw).unwrap();
+        let r = part_response(m.attachments().next().unwrap(), true);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "application/pdf");
+        assert_eq!(r.headers()[header::CONTENT_DISPOSITION], "attachment; filename=\"Re_u.pdf\"; filename*=UTF-8''Re%C3%A7u%2Epdf");
     }
 
     #[test]
