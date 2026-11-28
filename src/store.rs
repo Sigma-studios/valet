@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS push (
     endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL, agent TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER);
+CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, type TEXT NOT NULL, data BLOB NOT NULL);
 ";
 
 const COLORS: &[&str] = &["#3b82f6", "#16a34a", "#e11d48", "#f59e0b", "#8b5cf6", "#0891b2", "#db2777", "#65a30d"];
@@ -258,6 +259,28 @@ impl Store {
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let c = self.db();
         c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2", [key, value])?;
+        Ok(())
+    }
+
+    // Files: the alarm screen's background
+
+    /// A file's type and bytes.
+    pub fn file(&self, key: &str) -> Option<(String, Vec<u8>)> {
+        let c = self.db();
+        c.query_row("SELECT type, data FROM files WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional().unwrap()
+    }
+
+    pub fn set_file(&self, key: &str, ctype: &str, data: &[u8]) -> Result<()> {
+        let c = self.db();
+        c.execute(
+            "INSERT INTO files (key, type, data) VALUES (?1, ?2, ?3) ON CONFLICT (key) DO UPDATE SET type = ?2, data = ?3",
+            params![key, ctype, data],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_file(&self, key: &str) -> Result<()> {
+        self.db().execute("DELETE FROM files WHERE key = ?1", [key])?;
         Ok(())
     }
 

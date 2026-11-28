@@ -15,8 +15,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -64,9 +67,11 @@ final class Alarms {
                 return;
             }
             if (code != 200) throw new IOException("HTTP " + code);
-            JSONArray list = new JSONObject(read(h.getInputStream())).getJSONArray("alarms");
+            JSONObject got = new JSONObject(read(h.getInputStream()));
+            JSONArray list = got.getJSONArray("alarms");
             p.edit().putString("alarms", list.toString()).apply();
             schedule(c, list);
+            look(c, server, got.optJSONObject("look"));
         } catch (Exception e) {
             Log.w(TAG, "alarms not refreshed: " + e);
             try {
@@ -76,6 +81,48 @@ final class Alarms {
         } finally {
             periodic(c);
         }
+    }
+
+    /**
+     * The alarm screen's look (Settings → Alarm screen), kept for alarms
+     * offline, and its background, fetched again only when it changes.
+     */
+    private static void look(Context c, String server, JSONObject look) {
+        SharedPreferences p = MainActivity.prefs(c);
+        if (look == null) return;
+        p.edit().putString("look", look.toString()).apply();
+        JSONObject media = look.optJSONObject("media");
+        File file = background(c);
+        if (media == null) {
+            if (file.delete()) p.edit().remove("look_media").apply();
+            return;
+        }
+        long v = media.optLong("v");
+        if (v == p.getLong("look_media", -1) && file.exists()) return;
+        File part = new File(c.getFilesDir(), "alarm-background.part");
+        try {
+            HttpURLConnection h = (HttpURLConnection) new URL(server + media.optString("url")).openConnection();
+            String cookie = CookieManager.getInstance().getCookie(server);
+            if (cookie != null) h.setRequestProperty("Cookie", cookie);
+            h.setConnectTimeout(15_000);
+            h.setReadTimeout(60_000);
+            if (h.getResponseCode() != 200) throw new IOException("HTTP " + h.getResponseCode());
+            try (InputStream in = h.getInputStream(); OutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[65536];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            }
+            if (!part.renameTo(file)) throw new IOException("can't keep " + file);
+            p.edit().putLong("look_media", v).apply();
+            Log.i(TAG, "alarm background " + v + " kept");
+        } catch (Exception e) {
+            part.delete();
+            Log.w(TAG, "alarm background not fetched: " + e);
+        }
+    }
+
+    /** Where the alarm screen's background is kept. */
+    static File background(Context c) {
+        return new File(c.getFilesDir(), "alarm-background");
     }
 
     static String read(InputStream in) throws IOException {

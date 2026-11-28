@@ -44,6 +44,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/patterns", get(patterns_page).post(create_pattern))
         .route("/patterns/{id}", get(edit_pattern_page).post(save_pattern))
         .route("/patterns/{id}/delete", post(delete_pattern))
+        .route("/alarm-screen", get(alarm_screen::page_view).post(alarm_screen::save))
+        .route("/alarm-screen/background", get(alarm_screen::background))
         .route("/calendars", get(calendars_page).post(create_calendar))
         .route("/calendars/{id}", post(save_calendar))
         .route("/calendars/{id}/delete", post(delete_calendar))
@@ -121,6 +123,7 @@ macro_rules! guard {
 }
 
 mod agenda;
+mod alarm_screen;
 mod assets;
 mod calendar;
 mod push;
@@ -150,6 +153,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("/storage", "Storage"),
     ("/calendars", "Calendars"),
     ("/patterns", "Alert patterns"),
+    ("/alarm-screen", "Alarm screen"),
     ("/events", "Event alerts"),
     ("/import", "Import"),
     ("/connect", "Connect apps"),

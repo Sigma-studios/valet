@@ -14,6 +14,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("time.js", "text/javascript; charset=utf-8", include_bytes!("assets/time.js")),
     ("calendar.js", "text/javascript; charset=utf-8", include_bytes!("assets/calendar.js")),
     ("patterns.js", "text/javascript; charset=utf-8", include_bytes!("assets/patterns.js")),
+    ("alarm-screen.js", "text/javascript; charset=utf-8", include_bytes!("assets/alarm-screen.js")),
     ("icon-32.png", "image/png", include_bytes!("assets/icon-32.png")),
     ("icon-180.png", "image/png", include_bytes!("assets/icon-180.png")),
     ("icon-192.png", "image/png", include_bytes!("assets/icon-192.png")),

@@ -158,7 +158,7 @@ search waits once typing stops (100 ms unless changed), mail accounts
 (an address out of service can *stop syncing, keep the mail*: its mail
 stays readable everywhere, in the combined folders too, while valet no
 longer logs in to it or sends from it, and changes to its mail stay in
-valet; *Sync again* undoes it), [mail rules](#mail-rules), calendars and their default patterns, alert patterns, the alerts of each
+valet; *Sync again* undoes it), [mail rules](#mail-rules), calendars and their default patterns, alert patterns, the Android app's alarm screen, the alerts of each
 event, `.ics` import (Google, Outlook, IONOS exports; importing again updates
 instead of duplicating), how to connect each app, and the tokens that let a
 device read the [agenda](#the-agenda).
@@ -196,7 +196,14 @@ until stopped or snoozed) for the alerts of patterns set to *Ring like an
 alarm*, and **reminders**, plain notifications, for those set to *A
 notification* (like [birthdays](#birthdays)). The phone sets them a week ahead
 from valet's list, so they go off offline too, and looks again every few hours, after a restart, and when
-events or patterns change. And **notifications of new mail**, as above: its
+events or patterns change. How the alarm screen looks is set in Settings →
+**Alarm screen**, the same for every alarm: a background (a picture, a GIF or a
+video, played without sound), framed by dragging it on a preview the phone's
+shape and zooming (it always fills the screen, whatever the phone); how much
+it is darkened; the Stop and Snooze buttons' colours; and how long Snooze
+waits, its ▾ listing the other lengths (1, 2, 3, 5, 10, 20, 30, 45 minutes,
+1 hour). The phone keeps a copy of the background, so alarms show it offline.
+And **notifications of new mail**, as above: its
 window can't receive Web Push, so it asks valet about every quarter of an
 hour, which needs no Google account or Firebase (Android's settings for the
 app turn them off: Notifications → New mail). It needs no Play Store and no
@@ -394,4 +401,5 @@ e2e/run_calendar.sh <dir>   # the calendar page, the app and the agenda (tokens,
 e2e/run_notify.sh <dir>     # new mail told; CHROME_PUSH=1: real Web Push in a headless Chrome (needs the internet)
 e2e/run_addresses.sh <dir>  # completing addresses in the composer, the route and in a headless Chrome
 e2e/run_spell.sh <dir>      # spelling and grammar: the API, then underlines and corrections in a headless Chrome
+e2e/run_alarm_screen.sh <dir>  # the Android app's alarm screen: framing a picture, GIF or video in a headless Chrome (needs ffmpeg)
 ```

@@ -318,7 +318,7 @@ pub async fn alarms(State(app): St, headers: HeaderMap, Query(q): Query<AlarmsQu
     }
     rings.sort_by_key(|r| r.at);
     rings.truncate(100);
-    axum::Json(json!({ "at": now, "alarms": rings })).into_response()
+    axum::Json(json!({ "at": now, "alarms": rings, "look": super::alarm_screen::for_app(&app) })).into_response()
 }
 
 // Birthdays

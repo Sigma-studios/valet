@@ -22,7 +22,8 @@ import java.util.Locale;
 
 /**
  * An alarm going off: a notification that keeps ringing (the alarm sound,
- * through Do Not Disturb's "alarms") until stopped or snoozed, shown full
+ * through Do Not Disturb's "alarms") until stopped or snoozed (for the
+ * length set in valet, or one picked on the alarm screen), shown full
  * screen over the lock screen when allowed. Or, for patterns set to notify,
  * a plain notification (a birthday, tomorrow).
  */
@@ -51,7 +52,10 @@ public class AlarmReceiver extends BroadcastReceiver {
                 break;
             case SNOOZE:
                 nm.cancel(id);
-                long again = System.currentTimeMillis() + 10 * MINUTE;
+                // The length picked from the alarm screen's list, else the one set for Snooze.
+                int minutes = intent.getIntExtra("minutes", 0);
+                if (minutes <= 0) minutes = Look.of(c).snoozeMinutes;
+                long again = System.currentTimeMillis() + minutes * MINUTE;
                 Alarms.set(c, again, Alarms.ring(c, 10_000 + id % 10_000, about, again));
                 break;
             default:
@@ -161,7 +165,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             .setFullScreenIntent(full, true)
             .setContentIntent(full)
             .addAction(new Notification.Action.Builder(null, "Stop", action(c, STOP, id, about, at)).build())
-            .addAction(new Notification.Action.Builder(null, "Snooze 10 min", action(c, SNOOZE, id, about, at)).build())
+            .addAction(new Notification.Action.Builder(null, "Snooze " + Look.minutes(Look.of(c).snoozeMinutes), action(c, SNOOZE, id, about, at)).build())
             .build();
         n.flags |= Notification.FLAG_INSISTENT;
         nm.notify(id, n);
