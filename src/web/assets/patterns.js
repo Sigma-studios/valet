@@ -35,11 +35,11 @@
     const clock = (minutes = 9 * 60) => {
       const days = Math.max(0, Math.ceil(-minutes / 1440));
       const time = minutes + days * 1440;
-      const t = el('input', { type: 'time', value: `${pad(Math.floor(time / 60))}:${pad(time % 60)}`, required: true });
+      const t = window.valetTime.timeField({ value: `${pad(Math.floor(time / 60))}:${pad(time % 60)}`, required: true });
       const d = el('select', {}, ...[0, 1, 2, 3, 7].map((k) => option(k, k === 0 ? 'the same day' : k === 1 ? 'the day before' : `${k} days before`, k === days)));
       if (![0, 1, 2, 3, 7].includes(days)) d.append(option(days, `${days} days before`, true));
       const row = el('div', { class: 'alert-row' }, 'at ', t, d);
-      row.spec = () => (Number(d.value) ? `${d.value}d ` : '') + (t.value || '09:00');
+      row.spec = () => (Number(d.value) ? `${d.value}d ` : '') + (window.valetTime.hm(t.value) || '09:00');
       return row;
     };
     const add = (row) => {

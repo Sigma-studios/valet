@@ -12,12 +12,12 @@
   let calendars = [], patterns = [];
   const hidden = new Set(JSON.parse(localStorage.getItem('valet.cal.hidden') || '[]'));
   const fmt = (o) => new Intl.DateTimeFormat(lang, o);
-  const fTime = fmt({ hour: '2-digit', minute: '2-digit' });
+  const fTime = fmt({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const fDay = fmt({ weekday: 'long', day: 'numeric', month: 'long' });
   const fDayShort = fmt({ weekday: 'short', day: 'numeric', month: 'short' });
   const fMonth = fmt({ month: 'long', year: 'numeric' });
   const fWd = fmt({ weekday: 'short' });
-  const fAt = fmt({ hour: '2-digit', minute: '2-digit' });
+  const fAt = fmt({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
   // Dates are local midnights, and times wall clocks in valet's zone
   // (T.wall): the Date's own fields are what the page shows.
@@ -441,7 +441,7 @@
     const pattern = el('select', { name: 'pattern' }, el('option', { value: '' }, 'Automatic'),
       patterns.map((p) => el('option', { value: p.id, selected: ev && ev.pattern === p.id }, `${p.name}${p.ring ? ' ⏰' : p.notify ? ' 🔔' : ''}`)));
     const allDayBox = el('input', { type: 'checkbox', name: 'all_day', value: '1', checked: allDay });
-    const times = [input('start_time', hm(s), { type: 'time', required: true }), input('end_time', hm(f), { type: 'time', required: true })];
+    const times = [T.timeField({ name: 'start_time', value: hm(s), required: true }), T.timeField({ name: 'end_time', value: hm(f), required: true })];
     const sync = () => times.forEach((t) => { t.closest('label').style.display = allDayBox.checked ? 'none' : ''; t.disabled = allDayBox.checked; });
     allDayBox.addEventListener('change', sync);
     const startDate = input('start_date', ymd(s), { type: 'date', required: true });
@@ -473,6 +473,7 @@
       x.preventDefault();
       const data = new FormData(form);
       data.set('tz', zone);
+      if (!allDayBox.checked) for (const t of times) data.set(t.name, T.hm(t.value) || t.value);
       if (ev) { data.set('from_calendar', ev.calendar); data.set('name', ev.name); }
       try {
         const saved = await post('/calendar/event', data);

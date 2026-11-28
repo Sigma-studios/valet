@@ -73,11 +73,22 @@ def online():
     # A new event through the form.
     b.js("[...document.querySelectorAll('.cal-bar button')].find(x => x.textContent === 'New event').click()")
     wait(b, "document.querySelector('dialog.cal-dlg').open && !!document.querySelector('dialog form [name=title]')", "the form opens")
-    b.js("const f = document.querySelector('dialog form'); f.title.value = 'Made in the browser'; f.start_time.value = '14:00'; f.end_time.value = '15:15'")
+    # 24-hour times, though this browser speaks English (its own time field would say AM/PM).
+    check(b.js("navigator.language").startswith("en") and b.js("[...document.querySelectorAll('dialog form [name$=_time]')].map(t => t.type + ' ' + t.value).join()") == "text 09:00,text 10:00",
+          f"the form's times are 24-hour fields: {b.js('[...document.querySelectorAll(`dialog form [name$=_time]`)].map(t => t.type + ` ` + t.value).join()')}")
+    typed = b.js("""(() => { const t = document.querySelector('dialog form [name=start_time]'); const out = [];
+        for (const v of ['930', '9h30', '21.5', '7', '25:00']) { t.value = v; t.dispatchEvent(new Event('input')); t.dispatchEvent(new Event('change')); out.push(t.value + (t.validity.valid ? '' : '!')); }
+        return out.join() })()""")
+    check(typed == "09:30,09:30,21.5!,07:00,25:00!", f"times typed as people do are understood, the others refused: {typed}")
+    check(b.js("document.getElementById('valet-times').options.length") == 96, "every quarter of an hour offered")
+    b.js("const f = document.querySelector('dialog form'); f.title.value = 'Made in the browser'; for (const [n, v] of [['start_time', '14'], ['end_time', '1515']]) { f[n].value = v; f[n].dispatchEvent(new Event('input')); f[n].dispatchEvent(new Event('change')); }")
     b.shot(f"{shots}/form.png")
     b.js("document.querySelector('dialog form').requestSubmit()")
     wait(b, "!document.querySelector('dialog.cal-dlg').open", "saved and closed")
     wait(b, "[...document.querySelectorAll('.cal-week .ev')].some(e => e.textContent.includes('Made in the browser'))", "it shows at once")
+    check(not b.js("/\\b[AP]M\\b/.test(document.querySelector('.cal-week').textContent)"), "no AM/PM in the calendar")
+    check(" 14:00" in ev_title(b, "Made in the browser") or "14:00" in b.js("[...document.querySelectorAll('.cal-week .ev')].find(e => e.textContent.includes('Made in the browser')).textContent"),
+          "its time, 24-hour")
     b.js("[...document.querySelectorAll('.cal-week .ev')].find(e => e.textContent.includes('Made in the browser')).click()")
     wait(b, "document.querySelector('dialog.cal-dlg h2')?.textContent === 'Made in the browser'", "its card opens")
     check("14:00" in b.js("document.querySelector('dialog .meta').textContent"), "with its time")

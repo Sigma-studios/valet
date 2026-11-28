@@ -62,7 +62,7 @@
     b.textContent = text;
   };
   if (kept) {
-    const at = Number(kept.content) ? new Date(Number(kept.content) * 1000).toLocaleString([], valetTime.opts({ dateStyle: 'medium', timeStyle: 'short' })) + ` (${valetTime.label})` : '';
+    const at = Number(kept.content) ? new Date(Number(kept.content) * 1000).toLocaleString([], valetTime.opts({ day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })) + ` (${valetTime.label})` : '';
     banner(`Offline: this page is as it was${at ? ' on ' + at : ''}. Nothing can be sent or changed until you're back online.`);
   } else if (!navigator.onLine) {
     banner("You're offline: pages you opened before can still be read.");
