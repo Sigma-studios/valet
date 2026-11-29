@@ -16,8 +16,9 @@ const PART: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'
 /// The most days one request covers: two months.
 pub const MAX_DAYS: i64 = 62;
 
-/// A device's `Authorization: Bearer <token>`, still valid.
-fn bearer(app: &App, headers: &HeaderMap) -> bool {
+/// A device's `Authorization: Bearer <token>`, still valid. Also lets a
+/// device read the mail badge (push::badge), for a desktop bar's mail count.
+pub(super) fn bearer(app: &App, headers: &HeaderMap) -> bool {
     let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else { return false };
     let Some((scheme, token)) = value.trim().split_once(' ') else { return false };
     scheme.eq_ignore_ascii_case("bearer") && app.store.use_token(token, crate::mailstore::now())

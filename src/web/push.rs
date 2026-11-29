@@ -113,8 +113,9 @@ pub async fn new_mail(State(app): St, headers: HeaderMap, Query(q): Query<After>
 }
 
 /// The app's badge (on a Mac's Dock, a phone's icon): new mail still unread.
+/// A device token works too (as for the agenda), so a desktop bar can show it.
 pub async fn badge(State(app): St, headers: HeaderMap) -> Response {
-    if !authed(&app, &headers) {
+    if !super::agenda::bearer(&app, &headers) && !authed(&app, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({ "badge": app.mail.badge() }))).into_response()
