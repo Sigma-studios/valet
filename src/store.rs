@@ -69,8 +69,11 @@ pub struct Token {
     pub id: i64,
     pub name: String,
     pub created: i64,
-    /// When it last read the agenda.
+    /// When it was last used.
     pub used: Option<i64>,
+    /// It reads mail too (the latest messages, their text), not only the
+    /// agenda and the unread count.
+    pub mail: bool,
 }
 
 fn token_hash(token: &str) -> String {
@@ -221,6 +224,11 @@ impl Store {
                 c.execute("UPDATE patterns SET color = ?2 WHERE id = ?1", params![id, PATTERN_COLORS[i % PATTERN_COLORS.len()]])?;
             }
         }
+        // Added later: tokens that read mail. Those made before read the agenda only.
+        let has_mail: bool = c.query_row("SELECT COUNT(*) FROM pragma_table_info('tokens') WHERE name = 'mail'", [], |r| r.get(0))?;
+        if !has_mail {
+            c.execute_batch("ALTER TABLE tokens ADD COLUMN mail INTEGER NOT NULL DEFAULT 0;")?;
+        }
         Ok(())
     }
 
@@ -311,31 +319,42 @@ impl Store {
             .collect()
     }
 
-    // Device tokens: what reads the agenda (a desktop bar) without the password
+    // Device tokens: what reads the agenda (a desktop bar) without the
+    // password, and the mail too for those allowed to
 
-    /// Makes a token for device `name`: returned this once, only its hash kept.
-    pub fn create_token(&self, name: &str, now: i64) -> Result<String> {
+    /// Makes a token for device `name`, reading mail or not: returned this
+    /// once, only its hash kept.
+    pub fn create_token(&self, name: &str, mail: bool, now: i64) -> Result<String> {
         let mut bytes = [0u8; 32];
         aws_lc_rs::rand::fill(&mut bytes).map_err(|_| anyhow::anyhow!("no randomness"))?;
         let token = format!("valet_{}", hex::encode(bytes));
-        self.db().execute("INSERT INTO tokens (name, hash, created) VALUES (?1, ?2, ?3)", params![name, token_hash(&token), now])?;
+        self.db().execute("INSERT INTO tokens (name, hash, created, mail) VALUES (?1, ?2, ?3, ?4)", params![name, token_hash(&token), now, mail])?;
         Ok(token)
     }
 
     pub fn tokens(&self) -> Vec<Token> {
         let c = self.db();
-        let mut st = c.prepare("SELECT id, name, created, used FROM tokens ORDER BY created, id").unwrap();
-        st.query_map([], |r| Ok(Token { id: r.get(0)?, name: r.get(1)?, created: r.get(2)?, used: r.get(3)? })).unwrap().filter_map(Result::ok).collect()
+        let mut st = c.prepare("SELECT id, name, created, used, mail FROM tokens ORDER BY created, id").unwrap();
+        st.query_map([], |r| Ok(Token { id: r.get(0)?, name: r.get(1)?, created: r.get(2)?, used: r.get(3)?, mail: r.get(4)? }))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
     }
 
     pub fn revoke_token(&self, id: i64) -> Result<bool> {
         Ok(self.db().execute("DELETE FROM tokens WHERE id = ?1", [id])? > 0)
     }
 
-    /// Whether `token` is a device's, noting it was used.
-    pub fn use_token(&self, token: &str, now: i64) -> bool {
+    /// Lets a token read mail, or stops it; false if there is no such token.
+    pub fn set_token_mail(&self, id: i64, mail: bool) -> Result<bool> {
+        Ok(self.db().execute("UPDATE tokens SET mail = ?2 WHERE id = ?1", params![id, mail])? > 0)
+    }
+
+    /// Whether `token` is a device's (noting it was used), and if so whether
+    /// it reads mail.
+    pub fn use_token(&self, token: &str, now: i64) -> Option<bool> {
         let c = self.db();
-        c.execute("UPDATE tokens SET used = ?2 WHERE hash = ?1", params![token_hash(token), now]).is_ok_and(|n| n == 1)
+        c.query_row("UPDATE tokens SET used = ?2 WHERE hash = ?1 RETURNING mail", params![token_hash(token), now], |r| r.get(0)).ok()
     }
 
     // Calendars
@@ -787,18 +806,36 @@ mod tests {
     #[test]
     fn device_tokens_keep_only_a_hash() {
         let s = store();
-        let a = s.create_token("Laptop bar", 100).unwrap();
-        let b = s.create_token("Desktop", 200).unwrap();
+        let a = s.create_token("Laptop bar", false, 100).unwrap();
+        let b = s.create_token("Desktop", true, 200).unwrap();
         assert!(a.starts_with("valet_") && a.len() == 6 + 64 && a != b);
         let kept: String = s.db().query_row("SELECT group_concat(hash) FROM tokens", [], |r| r.get(0)).unwrap();
         assert!(!kept.contains(&a[6..]) && !kept.contains(&b[6..]), "not the tokens themselves");
-        assert!(s.use_token(&a, 300) && !s.use_token("valet_00", 300) && !s.use_token("", 300));
+        assert_eq!((s.use_token(&a, 300), s.use_token("valet_00", 300), s.use_token("", 300)), (Some(false), None, None));
         let t = s.tokens();
-        assert_eq!((t[0].name.as_str(), t[0].created, t[0].used), ("Laptop bar", 100, Some(300)));
-        assert_eq!(t[1].used, None);
+        assert_eq!((t[0].name.as_str(), t[0].created, t[0].used, t[0].mail), ("Laptop bar", 100, Some(300), false));
+        assert_eq!((t[1].used, t[1].mail), (None, true));
+        assert!(s.set_token_mail(t[0].id, true).unwrap() && s.set_token_mail(t[1].id, false).unwrap());
+        assert_eq!((s.use_token(&a, 310), s.use_token(&b, 310)), (Some(true), Some(false)));
+        assert!(!s.set_token_mail(999, true).unwrap());
         assert!(s.revoke_token(t[0].id).unwrap());
-        assert!(!s.use_token(&a, 400) && s.use_token(&b, 400));
+        assert_eq!((s.use_token(&a, 400), s.use_token(&b, 400)), (None, Some(false)));
         assert_eq!(s.tokens().len(), 1);
+    }
+
+    #[test]
+    fn tokens_made_before_mail_read_the_agenda_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tokens (id INTEGER PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER);
+             INSERT INTO tokens (name, hash, created) VALUES ('Bar', 'h', 1);",
+        )
+        .unwrap();
+        Store::schema(&conn).unwrap();
+        let s = Store { conn: Mutex::new(conn) };
+        let t = s.tokens();
+        assert_eq!((t.len(), t[0].name.as_str(), t[0].mail), (1, "Bar", false));
+        Store::schema(&s.db()).unwrap();
     }
 
     #[test]

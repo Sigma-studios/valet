@@ -1,14 +1,17 @@
 //! Notifications of new mail: turning them on in a browser (a Web Push
-//! subscription), the devices where they are on, and the arrivals valet's
-//! Android app asks for.
+//! subscription), the devices where they are on, the arrivals valet's
+//! Android app asks for, and the latest mail a desktop bar shows.
 
 use axum::Json;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use maud::{Markup, PreEscaped, html};
-use serde::Deserialize;
+use std::collections::HashMap;
 
+use maud::{Markup, PreEscaped, html};
+use serde::{Deserialize, Serialize};
+
+use super::agenda::Access;
 use super::{St, authed, back};
 use crate::notify::{self, Note};
 use crate::store::Push;
@@ -115,10 +118,93 @@ pub async fn new_mail(State(app): St, headers: HeaderMap, Query(q): Query<After>
 /// The app's badge (on a Mac's Dock, a phone's icon): new mail still unread.
 /// A device token works too (as for the agenda), so a desktop bar can show it.
 pub async fn badge(State(app): St, headers: HeaderMap) -> Response {
-    if !super::agenda::bearer(&app, &headers) && !authed(&app, &headers) {
+    if super::agenda::bearer(&app, &headers) == Access::Nothing && !authed(&app, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({ "badge": app.mail.badge() }))).into_response()
+}
+
+/// The messages `recent` gives unless asked, and the most it gives.
+const RECENT: usize = 15;
+const MAX_RECENT: usize = 50;
+/// About how much of a message's text it gives, in characters.
+const PREVIEW: usize = 1500;
+
+#[derive(Deserialize)]
+pub struct RecentQuery {
+    limit: Option<String>,
+}
+
+/// One message, as `recent` gives it.
+#[derive(Serialize, Debug)]
+pub struct Recent {
+    /// Its real row (in its account's inbox), as `/msg/<id>` takes it.
+    pub id: i64,
+    /// Its account's name.
+    pub account: String,
+    /// The sender's name, or the address when there's none.
+    pub from: String,
+    pub address: String,
+    pub subject: String,
+    /// Unix seconds.
+    pub date: i64,
+    pub unread: bool,
+    /// The text, on one line (HTML-only mail turned to text), cut at about
+    /// `PREVIEW` characters.
+    pub preview: String,
+    /// Opens it beside the inbox, as a notification does.
+    pub url: String,
+}
+
+/// `GET /mail/recent.json?limit=N`: the badge, and the latest messages of
+/// the inboxes (what the inbox page lists), newest first, with their text,
+/// for a desktop bar to show a sign-in code without opening valet. Logged
+/// in, or with a device token let read mail. Reading them here doesn't mark
+/// them read.
+pub async fn recent(State(app): St, headers: HeaderMap, Query(q): Query<RecentQuery>) -> Response {
+    if let Err(no) = super::agenda::reads_mail(&app, &headers) {
+        return no;
+    }
+    let limit = match q.limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => RECENT,
+        Some(s) => match s.parse::<usize>() {
+            Ok(n) if n >= 1 => n.min(MAX_RECENT),
+            _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("limit: {s} is not a number of messages (1 to {MAX_RECENT})") }))).into_response(),
+        },
+    };
+    let messages = recent_mail(&app, limit);
+    ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({ "badge": app.mail.badge(), "messages": messages }))).into_response()
+}
+
+/// The `limit` latest messages of the inboxes, newest first.
+pub fn recent_mail(app: &crate::App, limit: usize) -> Vec<Recent> {
+    let inboxes = app.mail.all_inboxes();
+    let mut rows = app.mail.messages(inboxes);
+    rows.sort_by_key(|m| std::cmp::Reverse((m.date, m.id)));
+    let names: HashMap<String, String> = app.accounts().into_iter().map(|a| (a.id, a.name)).collect();
+    rows.into_iter()
+        .filter_map(|row| {
+            let m = app.mail.source(row.clone());
+            let raw = app.mail.blob(&m.blob)?;
+            let p = mail_parser::MessageParser::default().parse(&raw)?;
+            let sender = p.from().and_then(|a| a.first());
+            let address = sender.and_then(|a| a.address()).unwrap_or("").trim().to_string();
+            let from = sender.and_then(|a| a.name()).map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| address.clone(), str::to_string);
+            let text = p.body_text(0).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            Some(Recent {
+                id: m.id,
+                account: app.mail.mailbox(m.mailbox).and_then(|b| b.account).and_then(|a| names.get(&a).cloned()).unwrap_or_default(),
+                from,
+                address,
+                subject: p.subject().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(),
+                date: row.date,
+                unread: !m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
+                preview: notify::cut(&text, PREVIEW),
+                url: format!("/inbox?open={}", row.id),
+            })
+        })
+        .take(limit)
+        .collect()
 }
 
 /// The settings' part: this device, and every device where notifications are on.
@@ -203,3 +289,158 @@ const SCRIPT: &str = r#"
   }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::App;
+
+    const CODE: &str = "From: \"Acme\" <no-reply@acme.test>\r\nTo: me@b.c\r\nSubject: Your sign-in code\r\nMessage-ID: <code@acme>\r\n\r\nHello,\r\n\r\n  Your code   is\r\n\r\n 482913.\r\n";
+    const HTML: &str = "From: shop@far.test\r\nSubject: Receipt\r\nMessage-ID: <html@far>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>Thanks for <b>your order</b></p><p>Total: 12&nbsp;EUR</p></body></html>\r\n";
+
+    /// An account whose inbox has three messages: an old one read, a long
+    /// HTML-only one, and the newest, a sign-in code, come in as new mail.
+    fn app() -> (Arc<App>, i64) {
+        let mail = crate::mailstore::MailStore::memory();
+        let json = r#"{"id":"w","name":"Work","address":"me@b.c","imap":"i:993","smtp":"s:465","password":"p"}"#;
+        mail.put_account(&serde_json::from_str(json).unwrap()).unwrap();
+        let inbox = mail.remote_mailbox("w", "INBOX", "Work/INBOX", "").unwrap();
+        let long = format!("From: Ann <ann@x.fr>\r\nSubject: Minutes\r\nMessage-ID: <long@x>\r\n\r\n{}", "word ".repeat(1000));
+        mail.add_fetched(inbox, long.as_bytes(), &["\\Seen".into()], 1000, 1).unwrap();
+        mail.add_fetched(inbox, HTML.as_bytes(), &[], 2000, 2).unwrap();
+        let (code, _) = mail.add_fetched(inbox, CODE.as_bytes(), &[], 3000, 3).unwrap();
+        mail.add_arrivals(&[code]).unwrap();
+        let config = crate::Config { user: "me".into(), password: "a long test password".into(), addresses: vec!["me@b.c".into()] };
+        (Arc::new(App::new(crate::store::Store::memory(), config, mail)), code)
+    }
+
+    fn headers(token: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(t) = token {
+            h.insert(header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+        }
+        h
+    }
+
+    async fn json(res: Response) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let (status, headers) = (res.status(), res.headers().clone());
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (status, headers, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+    }
+
+    async fn get(app: &Arc<App>, token: Option<&str>, limit: Option<&str>) -> (StatusCode, HeaderMap, serde_json::Value) {
+        json(recent(State(app.clone()), headers(token), Query(RecentQuery { limit: limit.map(String::from) })).await).await
+    }
+
+    #[tokio::test]
+    async fn recent_mail_needs_a_token_that_reads_mail() {
+        let (app, _) = app();
+        let agenda = app.store.create_token("agenda bar", false, 1).unwrap();
+        let mail = app.store.create_token("mail bar", true, 1).unwrap();
+
+        let (status, h, _) = get(&app, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(h.contains_key(header::WWW_AUTHENTICATE));
+        assert_eq!(get(&app, Some("valet_nope"), None).await.0, StatusCode::UNAUTHORIZED);
+        let (status, _, body) = get(&app, Some(&agenda), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, serde_json::json!({ "error": "this token can't read mail" }));
+
+        // The badge and the agenda still take either token.
+        assert_eq!(badge(State(app.clone()), headers(Some(&agenda))).await.status(), StatusCode::OK);
+        assert_eq!(badge(State(app.clone()), headers(Some(&mail))).await.status(), StatusCode::OK);
+        assert_eq!(badge(State(app.clone()), headers(None)).await.status(), StatusCode::UNAUTHORIZED);
+
+        // Turned on, the agenda's token reads mail; turned off, no longer.
+        let id = app.store.tokens().iter().find(|t| t.name == "agenda bar").unwrap().id;
+        app.store.set_token_mail(id, true).unwrap();
+        assert_eq!(get(&app, Some(&agenda), None).await.0, StatusCode::OK);
+        app.store.set_token_mail(id, false).unwrap();
+        assert_eq!(get(&app, Some(&agenda), None).await.0, StatusCode::FORBIDDEN);
+
+        // Logged in, no token is needed.
+        let mut cookie = HeaderMap::new();
+        cookie.insert(header::COOKIE, format!("{}={}", super::super::COOKIE, app.config.session()).parse().unwrap());
+        let res = recent(State(app.clone()), cookie, Query(RecentQuery { limit: None })).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn recent_mail_newest_first_with_its_text() {
+        let (app, code) = app();
+        let token = app.store.create_token("bar", true, 1).unwrap();
+        let (status, h, body) = get(&app, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body["badge"], 1);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        let first = &msgs[0];
+        let inbox_row = app.mail.row_in(app.mail.all_inboxes(), code).unwrap();
+        assert_eq!(
+            first,
+            &serde_json::json!({
+                "id": code,
+                "account": "Work",
+                "from": "Acme",
+                "address": "no-reply@acme.test",
+                "subject": "Your sign-in code",
+                "date": 3000,
+                "unread": true,
+                "preview": "Hello, Your code is 482913.",
+                "url": format!("/inbox?open={inbox_row}"),
+            })
+        );
+        // HTML-only mail as text; no name, the address.
+        assert_eq!((msgs[1]["from"].as_str(), msgs[1]["address"].as_str()), (Some("shop@far.test"), Some("shop@far.test")));
+        let html = msgs[1]["preview"].as_str().unwrap();
+        assert!(html.contains("Thanks for your order") && html.contains("Total: 12") && !html.contains('<'), "{html:?}");
+        // Long text is cut, read mail says so.
+        let long = msgs[2]["preview"].as_str().unwrap();
+        assert!(long.ends_with('…') && long.chars().count() <= PREVIEW + 1, "{} chars", long.chars().count());
+        assert_eq!((msgs[2]["subject"].as_str(), msgs[2]["unread"].as_bool()), (Some("Minutes"), Some(false)));
+
+        let (_, _, body) = get(&app, Some(&token), Some("1")).await;
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["id"], code);
+        assert_eq!(get(&app, Some(&token), Some("500")).await.2["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(get(&app, Some(&token), Some("0")).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(get(&app, Some(&token), Some("ten")).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn reading_recent_mail_marks_nothing_seen() {
+        let (app, code) = app();
+        let token = app.store.create_token("bar", true, 1).unwrap();
+        let flags = |id: i64| app.mail.message(id).unwrap().flags;
+        let inbox_row = app.mail.row_in(app.mail.all_inboxes(), code).unwrap();
+        let before = (flags(code), flags(inbox_row), app.mail.badge(), app.mail.count(app.mail.all_inboxes()));
+        for _ in 0..2 {
+            let (status, _, body) = get(&app, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["messages"][0]["unread"], true);
+        }
+        assert_eq!((flags(code), flags(inbox_row), app.mail.badge(), app.mail.count(app.mail.all_inboxes())), before);
+        assert!(!flags(code).iter().any(|f| f == "\\Seen"));
+        assert_eq!(app.mail.badge(), 1);
+        assert_eq!(app.mail.ops("w").len(), 0, "nothing for the provider either");
+    }
+
+    #[tokio::test]
+    async fn refresh_takes_a_token_that_reads_mail() {
+        // No account: nothing to wait for, it answers at once.
+        let config = crate::Config { user: "me".into(), password: "a long test password".into(), addresses: vec![] };
+        let app = Arc::new(App::new(crate::store::Store::memory(), config, crate::mailstore::MailStore::memory()));
+        let agenda = app.store.create_token("agenda bar", false, 1).unwrap();
+        let mail = app.store.create_token("mail bar", true, 1).unwrap();
+        let refresh = |token: Option<&str>| super::super::webmail::refresh(State(app.clone()), headers(token), Query(serde_json::from_str("{}").unwrap()));
+        assert_eq!(refresh(None).await.status(), StatusCode::UNAUTHORIZED);
+        let (status, _, body) = json(refresh(Some(&agenda)).await).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::FORBIDDEN, Some("this token can't read mail")));
+        let (status, _, body) = json(refresh(Some(&mail)).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["done"], true);
+    }
+}

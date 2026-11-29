@@ -1,6 +1,6 @@
 //! What's on, for something outside valet (a desktop bar): the occurrences
 //! of a few days, read with a device's token, and the settings page that
-//! makes and revokes those tokens.
+//! makes and revokes those tokens, and says which of them read mail.
 
 use chrono::{Duration, NaiveDate, TimeZone};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
@@ -16,12 +16,45 @@ const PART: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'
 /// The most days one request covers: two months.
 pub const MAX_DAYS: i64 = 62;
 
-/// A device's `Authorization: Bearer <token>`, still valid. Also lets a
-/// device read the mail badge (push::badge), for a desktop bar's mail count.
-pub(super) fn bearer(app: &App, headers: &HeaderMap) -> bool {
-    let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else { return false };
-    let Some((scheme, token)) = value.trim().split_once(' ') else { return false };
-    scheme.eq_ignore_ascii_case("bearer") && app.store.use_token(token, crate::mailstore::now())
+/// What a request's device token lets it read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Access {
+    /// No token, or not one of valet's (revoked, mistyped).
+    Nothing,
+    /// The agenda and the mail badge (push::badge), for a desktop bar.
+    Agenda,
+    /// Those, and the mail itself (push::recent, webmail::refresh).
+    Mail,
+}
+
+/// A device's `Authorization: Bearer <token>`: what it lets the request read.
+pub(super) fn bearer(app: &App, headers: &HeaderMap) -> Access {
+    let Some(value) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else { return Access::Nothing };
+    let Some((scheme, token)) = value.trim().split_once(' ') else { return Access::Nothing };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Access::Nothing;
+    }
+    match app.store.use_token(token, crate::mailstore::now()) {
+        None => Access::Nothing,
+        Some(false) => Access::Agenda,
+        Some(true) => Access::Mail,
+    }
+}
+
+/// For what reads mail: logged in, or a device token let read mail. Else the
+/// answer: 401 without a token (or a bad one), 403 with one that reads the
+/// agenda only.
+pub(super) fn reads_mail(app: &App, headers: &HeaderMap) -> Result<(), Response> {
+    match bearer(app, headers) {
+        Access::Mail => Ok(()),
+        _ if authed(app, headers) => Ok(()),
+        Access::Agenda => Err((StatusCode::FORBIDDEN, axum::Json(json!({ "error": "this token can't read mail" }))).into_response()),
+        Access::Nothing => Err(needs_token()),
+    }
+}
+
+fn needs_token() -> Response {
+    (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer realm=\"valet\"")], axum::Json(json!({ "error": "a device token is needed" }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -117,8 +150,8 @@ fn base_url(headers: &HeaderMap) -> String {
 /// `GET /api/agenda?from=YYYY-MM-DD&days=N`: from today, one day, unless
 /// asked; at most two months.
 pub async fn agenda(State(app): St, headers: HeaderMap, Query(q): Query<AgendaQuery>) -> Response {
-    if !bearer(&app, &headers) && !authed(&app, &headers) {
-        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer realm=\"valet\"")], axum::Json(json!({ "error": "a device token is needed" }))).into_response();
+    if bearer(&app, &headers) == Access::Nothing && !authed(&app, &headers) {
+        return needs_token();
     }
     let bad = |e: String| (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": e }))).into_response();
     let tz = calendar::default_zone();
@@ -149,40 +182,68 @@ pub async fn agenda(State(app): St, headers: HeaderMap, Query(q): Query<AgendaQu
 #[derive(Deserialize)]
 pub struct TokenForm {
     name: String,
+    /// The "Can read mail" box, ticked.
+    mail: Option<String>,
 }
 
-fn tokens_page(app: &App, m: &Msg, made: Option<(&str, &str)>, host: &str) -> Response {
+/// A made token, shown once: its device, the token, whether it reads mail.
+struct Made<'a> {
+    name: &'a str,
+    token: &'a str,
+    mail: bool,
+}
+
+fn tokens_page(app: &App, m: &Msg, made: Option<Made>, host: &str) -> Response {
     let tokens = app.store.tokens();
     page("Agenda tokens", "/tokens", html! {
         h1 { "Agenda tokens" }
         (flash(m))
         p {
-            "A token lets one device read what's on — " code { "GET /api/agenda" } " — without valet's password: "
-            "a desktop bar, say. It reads nothing else and changes nothing; the password still logs in everywhere else."
+            "A token lets one device read what's on — " code { "GET /api/agenda" } " — and how much new mail is unread — "
+            code { "GET /mail/badge.json" } " — without valet's password: a desktop bar, say. "
+            "It reads nothing else and changes nothing; the password still logs in everywhere else."
         }
-        @if let Some((name, token)) = made {
+        p {
+            "A token can also be let read mail. It then lists the latest messages of the inboxes, who from, the subject and their text — "
+            code { "GET /mail/recent.json" } " — and asks valet to check for new mail now — " code { "POST /mail/refresh" } ". "
+            "That's for a bar that shows a sign-in code without opening valet; reading them there doesn't mark them read. "
+            "Whoever has such a token reads what comes in, password resets included: let only the devices that need it."
+        }
+        @if let Some(made) = made {
             div.card style="border-left:3px solid var(--good)" {
-                p { b { "The token for " (name) ":" } }
-                p { code #token { (token) } " " button type="button" onclick="navigator.clipboard.writeText(document.getElementById('token').textContent).then(() => this.textContent = 'Copied')" { "Copy" } }
+                p { b { "The token for " (made.name) ":" } }
+                p { code #token { (made.token) } " " button type="button" onclick="navigator.clipboard.writeText(document.getElementById('token').textContent).then(() => this.textContent = 'Copied')" { "Copy" } }
                 p.small { "Copy it now: valet keeps only a fingerprint of it, so this page can't show it again." }
-                p.small.muted { "For instance:" br; code { "curl -H 'Authorization: Bearer " (token) "' '" (host) "/api/agenda?from=" (chrono::Utc::now().with_timezone(&calendar::default_zone()).format("%Y-%m-%d")) "&days=7'" } }
+                p.small.muted { "For instance:" br; code { "curl -H 'Authorization: Bearer " (made.token) "' '" (host) "/api/agenda?from=" (chrono::Utc::now().with_timezone(&calendar::default_zone()).format("%Y-%m-%d")) "&days=7'" } }
+                @if made.mail {
+                    p.small.muted { "And the latest mail:" br; code { "curl -H 'Authorization: Bearer " (made.token) "' '" (host) "/mail/recent.json?limit=10'" } }
+                }
             }
         }
         form.card.row method="post" action="/tokens" {
             label { "Device" input name="name" required maxlength="80" placeholder="Laptop's bar" autocomplete="off"; }
+            label style="flex-direction:row; align-items:center; gap:6px" { input type="checkbox" name="mail" value="1"; "Can read mail" }
             button type="submit" { "Make a token" }
         }
         @if tokens.is_empty() {
             p.muted { "No token yet." }
         } @else {
             div.card.scroll { table {
-                tr { th { "Device" } th { "Made" } th { "Last read the agenda" } th {} }
+                tr { th { "Device" } th { "Made" } th { "Last used" } th { "Mail" } th {} }
                 @for t in &tokens {
                     tr {
                         td { (t.name) }
                         td { (at(t.created)) }
                         td { @if let Some(u) = t.used { (at(u)) } @else { span.muted { "never" } } }
-                        td { form method="post" action={"/tokens/" (t.id) "/revoke"} onsubmit="return confirm('Revoke this token? Its device can no longer read the agenda.')" {
+                        td {
+                            form method="post" action={"/tokens/" (t.id) "/mail"}
+                                onsubmit=[(!t.mail).then_some("return confirm('Let this device read your mail? Whoever has its token reads your latest messages, sign-in codes and password resets included.')")] {
+                                input type="hidden" name="mail" value=(if t.mail { "0" } else { "1" });
+                                @if t.mail { "Reads mail " button.plain type="submit" title="The agenda and the unread count only, from now on" { "Stop" } }
+                                @else { span.muted { "Agenda only " } button.plain type="submit" { "Let it read mail" } }
+                            }
+                        }
+                        td { form method="post" action={"/tokens/" (t.id) "/revoke"} onsubmit="return confirm('Revoke this token? Its device can no longer read the agenda, or mail.')" {
                             button.plain type="submit" { "Revoke" }
                         } }
                     }
@@ -203,16 +264,34 @@ pub async fn create_token(State(app): St, headers: HeaderMap, Form(f): Form<Toke
     if name.is_empty() {
         return back("/tokens", None, Some("Name the device the token is for."));
     }
-    match app.store.create_token(name, crate::mailstore::now()) {
-        Ok(token) => tokens_page(&app, &Msg::default(), Some((name, &token)), &base_url(&headers)),
+    let mail = f.mail.is_some();
+    match app.store.create_token(name, mail, crate::mailstore::now()) {
+        Ok(token) => tokens_page(&app, &Msg::default(), Some(Made { name, token: &token, mail }), &base_url(&headers)),
         Err(e) => back("/tokens", None, Some(&format!("No token made: {e}"))),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TokenMail {
+    /// `1` to let the token read mail, `0` to stop it.
+    mail: String,
+}
+
+pub async fn token_mail(State(app): St, headers: HeaderMap, Path(id): Path<i64>, Form(f): Form<TokenMail>) -> Response {
+    guard!(app, headers);
+    let mail = f.mail == "1";
+    match app.store.set_token_mail(id, mail) {
+        Ok(true) if mail => back("/tokens", Some("That device can read mail now."), None),
+        Ok(true) => back("/tokens", Some("That device reads the agenda only now, no mail."), None),
+        Ok(false) => back("/tokens", None, Some("That token was revoked.")),
+        Err(e) => back("/tokens", None, Some(&e.to_string())),
     }
 }
 
 pub async fn revoke_token(State(app): St, headers: HeaderMap, Path(id): Path<i64>) -> Response {
     guard!(app, headers);
     match app.store.revoke_token(id) {
-        Ok(true) => back("/tokens", Some("Revoked: that device can no longer read the agenda."), None),
+        Ok(true) => back("/tokens", Some("Revoked: that device can no longer read the agenda, or mail."), None),
         Ok(false) => back("/tokens", None, Some("That token was revoked already.")),
         Err(e) => back("/tokens", None, Some(&e.to_string())),
     }
@@ -267,7 +346,7 @@ mod tests {
         let app = app();
         assert_eq!(get(&app, None, "from=2026-10-19&days=14").await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(get(&app, Some("valet_nope"), "from=2026-10-19&days=14").await.0, StatusCode::UNAUTHORIZED);
-        let token = app.store.create_token("bar", 1).unwrap();
+        let token = app.store.create_token("bar", false, 1).unwrap();
 
         let (status, body) = get(&app, Some(&token), "from=2026-10-19&days=9").await;
         assert_eq!(status, StatusCode::OK);

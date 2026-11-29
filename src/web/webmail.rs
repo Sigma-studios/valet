@@ -3447,9 +3447,12 @@ pub struct RefreshQuery {
 /// once each has been through its inbox and the real folders of `folder`
 /// (with none given, or All mail, through all its folders), or has failed,
 /// or after 30 seconds. Says which failed, and which it stopped waiting for.
+/// Each pass takes the inbox first, so the inboxes are checked first even
+/// with no folder. Logged in, or with a device token let read mail (a
+/// desktop bar's refresh button).
 pub async fn refresh(State(app): St, headers: HeaderMap, Query(q): Query<RefreshQuery>) -> Response {
-    if !authed(&app, &headers) {
-        return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "logged out" }))).into_response();
+    if let Err(no) = super::agenda::reads_mail(&app, &headers) {
+        return no;
     }
     let shown: Vec<Mailbox> = match q.folder.and_then(|id| app.mail.mailbox(id)) {
         Some(b) if b.is_node() => app.mail.node(b.id).map(|n| n.members).unwrap_or_default().into_iter().filter_map(|m| app.mail.mailbox(m)).collect(),

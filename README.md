@@ -253,8 +253,41 @@ deleted and cancelled ones left out), each with:
 
 Each device gets its own token, made in Settings → *Agenda tokens* and shown
 that once (valet keeps only its SHA-256), revoked there; the page says when each
-last read the agenda. A token reads the agenda and nothing else: no mail, no
-CalDAV, no changes. Logged in, the browser reads it too.
+was last used. A token reads the agenda and the unread count
+(`GET /mail/badge.json`) and nothing else: no mail, no CalDAV, no changes,
+unless it is let read mail (below). Logged in, the browser reads it too.
+
+### The latest mail
+
+A token can be let read mail, when it is made (*Can read mail*) or later from
+the list of tokens; those made before can't until then. It is for a bar that
+shows a sign-in code without opening valet, and whoever has such a token reads
+what comes in, password resets included.
+
+```sh
+curl -H "Authorization: Bearer valet_…" "https://mail.example.com/mail/recent.json?limit=15"
+```
+
+It answers `{"badge", "messages"}`: the badge as `/mail/badge.json` gives it,
+and the latest messages of the inboxes (what the inbox page lists), newest
+first, `limit` of them (15 unless given, at most 50). Reading them there
+doesn't mark them read. Each has:
+
+| Field | |
+|---|---|
+| `id` | the message (its row in its account's inbox, as `/msg/<id>` takes it) |
+| `account` | its account's name |
+| `from`, `address` | the sender's name (the address when there's none) and address |
+| `subject` | |
+| `date` | unix seconds |
+| `unread` | |
+| `preview` | its text on one line (HTML-only mail turned to text), cut at about 1500 characters |
+| `url` | opens it beside the inbox, as a notification does |
+
+A token that reads the agenda only gets 403 (`{"error": "this token can't read
+mail"}`), none or a bad one 401. `POST /mail/refresh` takes such a token too:
+it asks every account to check its inbox now, and answers once they have
+been through their folders, or after 30 seconds.
 
 The calendar page, CalDAV and the agenda find occurrences the same way
 (`calendar::occurrences_in`): RRULE, RDATE and EXDATE in the event's own zone

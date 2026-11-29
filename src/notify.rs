@@ -135,7 +135,8 @@ fn snippet(text: &str) -> String {
     cut(&words.join(" "), 160)
 }
 
-fn cut(s: &str, max: usize) -> String {
+/// `s`, cut after `max` characters (an ellipsis then).
+pub fn cut(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", s[..i].trim_end()),
         None => s.to_string(),
