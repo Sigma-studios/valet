@@ -429,6 +429,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn marking_read_takes_a_token_that_reads_mail() {
+        let (app, _) = app();
+        let agenda = app.store.create_token("agenda bar", false, 1).unwrap();
+        let mail = app.store.create_token("mail bar", true, 1).unwrap();
+        let (_, _, body) = get(&app, Some(&mail), None).await;
+        let id = body["messages"][0]["id"].as_i64().unwrap();
+        let seen = |token: Option<&str>| super::super::webmail::mark_seen(State(app.clone()), headers(token), axum::extract::Path(id));
+        assert_eq!(seen(None).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(seen(Some(&agenda)).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(app.mail.badge(), 1, "refused: still unread");
+        assert_eq!(seen(Some(&mail)).await.status(), StatusCode::NO_CONTENT);
+        let (_, _, body) = get(&app, Some(&mail), None).await;
+        assert_eq!(body["messages"][0]["unread"], false);
+        assert_eq!(app.mail.badge(), 0);
+    }
+
+    #[tokio::test]
     async fn refresh_takes_a_token_that_reads_mail() {
         // No account: nothing to wait for, it answers at once.
         let config = crate::Config { user: "me".into(), password: "a long test password".into(), addresses: vec![] };

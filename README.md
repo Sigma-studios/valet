@@ -271,7 +271,8 @@ curl -H "Authorization: Bearer valet_…" "https://mail.example.com/mail/recent.
 It answers `{"badge", "messages"}`: the badge as `/mail/badge.json` gives it,
 and the latest messages of the inboxes (what the inbox page lists), newest
 first, `limit` of them (15 unless given, at most 50). Reading them there
-doesn't mark them read. Each has:
+doesn't mark them read; `POST /msg/<id>/seen` with the same token does, for a
+message's `id` (the only change such a token can make). Each has:
 
 | Field | |
 |---|---|

@@ -206,6 +206,7 @@ fn tokens_page(app: &App, m: &Msg, made: Option<Made>, host: &str) -> Response {
         p {
             "A token can also be let read mail. It then lists the latest messages of the inboxes, who from, the subject and their text — "
             code { "GET /mail/recent.json" } " — and asks valet to check for new mail now — " code { "POST /mail/refresh" } ". "
+            "It can also mark one read — " code { "POST /msg/<id>/seen" } " — and nothing else: no replies, no deletions. "
             "That's for a bar that shows a sign-in code without opening valet; reading them there doesn't mark them read. "
             "Whoever has such a token reads what comes in, password resets included: let only the devices that need it."
         }

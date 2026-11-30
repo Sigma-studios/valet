@@ -1483,9 +1483,11 @@ const PANE_SCRIPT: &str = r#"
 "#;
 
 /// Marks a message read (the list's script, opening it in place).
+/// Logged in, or with a device token let read mail: a desktop bar's "mark
+/// read" next to a message it lists.
 pub async fn mark_seen(State(app): St, headers: HeaderMap, Path(id): Path<i64>) -> Response {
-    if !authed(&app, &headers) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if let Err(no) = super::agenda::reads_mail(&app, &headers) {
+        return no;
     }
     let Some((_, src, folder)) = locate(&app, id) else { return StatusCode::NOT_FOUND.into_response() };
     if !has_flag(&src, "\\Seen") {
