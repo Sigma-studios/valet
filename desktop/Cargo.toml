@@ -1,0 +1,18 @@
+[package]
+name = "valet-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "valet's own site in a window of its own, for Linux desktops"
+
+[dependencies]
+cosmic-protocols = { version = "0.2", default-features = false, features = ["client"] }
+dirs = "6"
+gtk = "0.19"
+notify-rust = "4.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.38"
+webkit2gtk = "3"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wry = "0.58"

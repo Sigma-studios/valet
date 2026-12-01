@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>valet</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { display: grid; place-items: center; min-height: 100vh; margin: 0; }
+  form { display: grid; gap: 12px; width: min(420px, 90vw); }
+  h1 { font-size: 1.4rem; margin: 0; }
+  p { margin: 0; opacity: .75; }
+  input, button { font: inherit; padding: 10px 12px; border-radius: 8px; border: 1px solid #8884; }
+  button { background: #2563eb; color: white; border: 0; cursor: pointer; }
+  #error { color: #dc2626; }
+</style>
+</head>
+<body>
+<form id="form">
+  <h1>Your valet</h1>
+  <p>The address of your valet, as in your browser.</p>
+  <input id="address" type="url" placeholder="https://mail.example.com" autofocus required>
+  <p id="error" hidden>That isn't a web address.</p>
+  <button type="submit">Open</button>
+</form>
+<script>
+  window.notAnAddress = () => { document.getElementById('error').hidden = false; };
+  document.getElementById('address').type = 'text';
+  document.getElementById('form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    window.ipc.postMessage(JSON.stringify({ server: document.getElementById('address').value }));
+  });
+</script>
+</body>
+</html>

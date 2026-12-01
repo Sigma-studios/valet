@@ -254,6 +254,8 @@ const SCRIPT: &str = r#"
   const ios = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone;
   if (window.ValetApp) {
     say("valet's Android app tells you of new mail itself: it looks every quarter of an hour or so. Android's settings for the app turn it off (Notifications → New mail).");
+  } else if (/ValetDesktop\//.test(navigator.userAgent)) {
+    say("valet's desktop app tells you of new mail itself: it looks every minute while it runs. Closing its window keeps it running; Ctrl+Q quits it.");
   } else if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
     say(ios ? 'On an iPhone or iPad, add valet to the Home Screen first (Share → Add to Home Screen), then turn notifications on from there.' : "This browser can't show notifications from valet.");
   } else {

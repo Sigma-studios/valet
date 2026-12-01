@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=valet
+GenericName=Mail & Calendar
+Comment=Your mail and calendar
+Exec=valet-desktop
+Icon=valet
+Terminal=false
+Categories=Office;Network;Email;Calendar;
+Keywords=mail;email;inbox;compose;calendar;agenda;events;schedule;
+StartupWMClass=valet
+Actions=Mail;Calendar;Write;
+
+[Desktop Action Mail]
+Name=Mail
+Exec=valet-desktop inbox
+
+[Desktop Action Calendar]
+Name=Calendar
+Exec=valet-desktop calendar
+
+[Desktop Action Write]
+Name=Write
+Exec=valet-desktop compose

@@ -225,6 +225,26 @@ only changes to `android/` need installing again: each commit touching it is a
 new build number. Updates must be signed with the same key (the debug key in
 `~/.android/`), or the app has to be removed first.
 
+**Linux desktop**: `desktop/` is valet's own window there, as `android/` is
+on a phone: the site in a window that the desktop frames like every other
+(a browser's app window gets either that or its launcher's Mail, Calendar and
+Write switching the open window, never both). One valet runs at a time:
+`valet-desktop calendar` brings the open window forward on the calendar.
+Closing the window keeps valet running, to tell of **new mail** as the Android
+app does (it asks every minute: the window can't receive Web Push), and
+Ctrl+Q quits; `valet-desktop --background` starts it hidden, with the session.
+Links in mail open in the browser, downloads go to Downloads. It asks for
+valet's address the first time (or `--server`, or `VALET_URL`). It runs
+under X11 (XWayland) so that the desktop draws its frame, and brings its
+window forward through COSMIC's own protocols (COSMIC ignores X11's).
+
+```sh
+cd desktop && cargo build --release   # needs WebKitGTK 4.1, GTK 3 and libsoup 3
+```
+
+`valet.desktop` and `valet.png` are its launcher and icon, for
+`~/.local/share/applications` and an icon theme.
+
 ## The agenda
 
 What's on between two dates, for something outside valet, like a desktop bar
