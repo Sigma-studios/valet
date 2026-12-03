@@ -458,6 +458,10 @@ a.compose:hover { text-decoration:none; filter:brightness(1.1); }
   .pane:has(> .split.reading) { overflow:hidden; display:flex; flex-direction:column; padding-bottom:0; }
   .split.reading { flex:1; min-height:0; display:grid; grid-template-columns:minmax(220px, 26%) 1fr; gap:14px; }
   .split.reading > .listcol, .split.reading > .readcol { min-height:0; overflow-y:auto; padding-bottom:16px; }
+  /* A layer of its own: WebKitGTK (the desktop app) otherwise repaints the
+     whole column at every step of a scroll, and drops frames. Opaque, the
+     page's colour, so that Chrome keeps its text as sharp as the rest's. */
+  .split.reading > .listcol { transform:translateZ(0); background:var(--bg); }
   .split.reading .list a.link { display:block; padding:9px 10px 9px 8px; }
   .split.reading .list .star, .split.reading .list .from, .split.reading .list .tag, .split.reading .list .preview, .split.reading .list .when { display:none; }
   .split.reading .list .line { display:block; }
@@ -539,11 +543,12 @@ pub(super) const FILTER_CSS: &str = r#"
 .toolbar .search { flex:1; min-width:160px; display:flex; position:relative; }
 .toolbar .search input { flex:1; min-width:0; }
 /* Searching (or filtering): a spinner in the field, the list dimmed; only
-   past a moment, so quick answers don't flicker. */
+   past a moment, so quick answers don't flicker. It turns only then: turning
+   unseen, it would have the page drawn again at every frame. */
 .toolbar .search::after { content:""; position:absolute; right:30px; top:50%; width:12px; height:12px; margin-top:-8px;
-  border:2px solid var(--muted); border-right-color:transparent; border-radius:50%; animation:spin .7s linear infinite;
+  border:2px solid var(--muted); border-right-color:transparent; border-radius:50%;
   opacity:0; pointer-events:none; transition:opacity .1s; }
-.toolbar.searching .search::after { opacity:1; transition-delay:.15s; }
+.toolbar.searching .search::after { opacity:1; transition-delay:.15s; animation:spin .7s linear infinite; }
 .split .listcol { transition:opacity .1s; }
 .split.searching .listcol { opacity:.5; transition-delay:.15s; }
 .toolbar a.button, .toolbar button { background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 10px; }
