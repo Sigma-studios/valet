@@ -346,20 +346,23 @@ fn sidebar(app: &App, current: i64) -> Markup {
     html! {
         nav.folders {
             a.compose href="/compose" { "Write" }
-            div.section { "Folders" }
-            @for (i, (n, b)) in tree.iter().enumerate() {
-                div.node data-id=(n.id) data-depth=(n.depth) style={"--depth:" (n.depth)} {
-                    @if has_kids(i) { button.twisty type="button" aria-label="Show or hide the folders inside" aria-expanded="false" { (PreEscaped(CHEVRON)) } }
-                    @else { span.twisty {} }
-                    (item(b))
+            // What scrolls, under Write.
+            div.tree {
+                div.section { "Folders" }
+                @for (i, (n, b)) in tree.iter().enumerate() {
+                    div.node data-id=(n.id) data-depth=(n.depth) style={"--depth:" (n.depth)} {
+                        @if has_kids(i) { button.twisty type="button" aria-label="Show or hide the folders inside" aria-expanded="false" { (PreEscaped(CHEVRON)) } }
+                        @else { span.twisty {} }
+                        (item(b))
+                    }
                 }
-            }
-            a.edit-tree href="/tree" { "Edit folders" }
-            details.accounts #accounts open[in_accounts] {
-                summary { span.twisty { (PreEscaped(CHEVRON)) } "Accounts" }
-                @for (a, boxes) in &per {
-                    div.account { span { (a.name) } a href={"/folders/" (a.id)} title="Manage this account's folders" { "Edit" } }
-                    @for b in boxes { (item(b)) }
+                a.edit-tree href="/tree" { "Edit folders" }
+                details.accounts #accounts open[in_accounts] {
+                    summary { span.twisty { (PreEscaped(CHEVRON)) } "Accounts" }
+                    @for (a, boxes) in &per {
+                        div.account { span { (a.name) } a href={"/folders/" (a.id)} title="Manage this account's folders" { "Edit" } }
+                        @for b in boxes { (item(b)) }
+                    }
                 }
             }
         }
@@ -379,7 +382,9 @@ fn sidebar(app: &App, current: i64) -> Markup {
 
 const MAIL_CSS: &str = r#"
 .mail { display:grid; grid-template-columns: 230px 1fr; gap:20px; align-items:start; }
-.folders { display:flex; flex-direction:column; gap:1px; position:sticky; top:12px; max-height:calc(100vh - 24px); overflow-y:auto; font-size:14px; }
+/* Write stays; the folders under it scroll, their scrollbar beside them only. */
+.folders { display:flex; flex-direction:column; position:sticky; top:12px; max-height:calc(100vh - 24px); font-size:14px; }
+.folders > .tree { flex:1; min-height:0; display:flex; flex-direction:column; gap:1px; overflow-y:auto; }
 .folders .section, .folders details.accounts summary { padding:4px 8px; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }
 .folders .section { margin-top:6px; }
 .folders .node { display:flex; align-items:center; padding-left:calc(var(--depth, 0) * 16px); } .folders .node[hidden] { display:none; }
@@ -452,21 +457,6 @@ a.compose:hover { text-decoration:none; filter:brightness(1.1); }
 .pane:has(#bulk input[name=id]:checked) .toolbar .bulk-actions { display:flex; }
 .toolbar .bulk-actions .count { font-size:14px; font-weight:600; margin-right:4px; }
 .toolbar label.pickall { display:flex; flex-direction:row; align-items:center; margin:0 4px 0 12px; }
-/* A message opened from the list: beside it when there's room (the list
-   then shows subjects only), instead of it otherwise. */
-@media (min-width: 1260px) {
-  .pane:has(> .split.reading) { overflow:hidden; display:flex; flex-direction:column; padding-bottom:0; }
-  .split.reading { flex:1; min-height:0; display:grid; grid-template-columns:minmax(220px, 26%) 1fr; gap:14px; }
-  .split.reading > .listcol, .split.reading > .readcol { min-height:0; overflow-y:auto; padding-bottom:16px; }
-  /* A layer of its own: WebKitGTK (the desktop app) otherwise repaints the
-     whole column at every step of a scroll, and drops frames. Opaque, the
-     page's colour, so that Chrome keeps its text as sharp as the rest's. */
-  .split.reading > .listcol { transform:translateZ(0); background:var(--bg); }
-  .split.reading .list a.link { display:block; padding:9px 10px 9px 8px; }
-  .split.reading .list .star, .split.reading .list .from, .split.reading .list .tag, .split.reading .list .preview, .split.reading .list .when { display:none; }
-  .split.reading .list .line { display:block; }
-  .split.reading .readcol > .toolbar { position:sticky; top:0; z-index:2; background:var(--bg); padding-bottom:10px; margin-bottom:2px; }
-}
 @media (max-width: 1259px) { .split.reading > .listcol { display:none; } }
 .toolbar button.refresh:disabled { opacity:.7; cursor:progress; }
 .headers { margin-bottom:12px; } .headers h1 { margin:0 0 8px; }
@@ -483,13 +473,33 @@ a.compose:hover { text-decoration:none; filter:brightness(1.1); }
 form.write { display:flex; flex-direction:column; gap:10px; }
 form.write textarea { min-height:320px; font:inherit; padding:8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); resize:vertical; }
 /* Wider than a phone: the window is the app; the bar and the folders stay,
-   the list (or message) scrolls under its pinned toolbar. */
+   and only what is read scrolls, under the buttons that act on it: the list,
+   or the message. Their scrollbars thus never run over the buttons. */
 @media (min-width: 721px) {
   body:has(> header) > main { display:flex; flex-direction:column; overflow:hidden; padding-bottom:0; }
   .mail { flex:1; min-height:0; align-items:stretch; }
   .mail > nav.folders { position:static; max-height:none; min-height:0; padding-bottom:16px; }
   .mail > .pane { min-width:0; min-height:0; overflow-y:auto; padding-bottom:16px; }
   .pane > .toolbar { position:sticky; top:0; z-index:2; background:var(--bg); padding-bottom:10px; margin-bottom:2px; }
+  .mail > .pane:has(> .split, > .card.reader) { display:flex; flex-direction:column; overflow:hidden; padding-bottom:0; }
+  .pane > .split { flex:1; min-height:0; overflow-y:auto; padding-bottom:16px; }
+  .pane > .split.reading { display:flex; flex-direction:column; overflow:hidden; padding-bottom:0; }
+  .split.reading > .readcol { flex:1; min-height:0; display:flex; flex-direction:column; }
+  .readcol > .toolbar { padding-bottom:10px; margin-bottom:2px; }
+  :is(.readcol, .pane) > .card.reader { flex:1; min-height:0; overflow-y:auto; margin-bottom:16px; }
+}
+/* A message opened from the list: beside it when there's room (the list
+   then shows subjects only), instead of it otherwise. */
+@media (min-width: 1260px) {
+  .pane > .split.reading { display:grid; grid-template-columns:minmax(220px, 26%) 1fr; grid-template-rows:minmax(0, 1fr); gap:14px; }
+  .split.reading > .listcol { min-height:0; overflow-y:auto; padding-bottom:16px; }
+  /* A layer of its own: WebKitGTK (the desktop app) otherwise repaints the
+     whole column at every step of a scroll, and drops frames. Opaque, the
+     page's colour, so that Chrome keeps its text as sharp as the rest's. */
+  .split.reading > .listcol { transform:translateZ(0); background:var(--bg); }
+  .split.reading .list a.link { display:block; padding:9px 10px 9px 8px; }
+  .split.reading .list .star, .split.reading .list .from, .split.reading .list .tag, .split.reading .list .preview, .split.reading .list .when { display:none; }
+  .split.reading .list .line { display:block; }
 }
 @media (max-width: 720px) {
   .mail { display:block; } nav.folders { display:none; } .folders-menu { display:block; }
@@ -1386,7 +1396,7 @@ const PANE_SCRIPT: &str = r#"
   let listAt = null;
   const leaveList = () => {
     if (!narrow.matches || listAt) return;
-    const s = framed.matches ? split.closest('.pane') : document.scrollingElement;
+    const s = framed.matches ? split : document.scrollingElement;
     listAt = [s, s.scrollTop];
     s.scrollTop = 0;
   };
