@@ -115,6 +115,62 @@ pub async fn new_mail(State(app): St, headers: HeaderMap, Query(q): Query<After>
     Json(serde_json::json!({ "last": last, "notes": notes })).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct LinkQuery {
+    /// Seconds between pings: the phone picks what its network keeps open.
+    ping: Option<u64>,
+}
+
+/// For valet's Android app, held open so it learns of changes at once rather
+/// than by asking (server-sent events): `hello` first, then `changed` with
+/// what changed, `alarms` (what its alarms come from) and/or `mail` (mail
+/// come into an inbox); the app then asks as before (alarms.json,
+/// new.json). A comment every `ping` seconds keeps the phone's network from
+/// dropping the quiet connection (and tells the app it is alive). Ends when
+/// valet stops; the app connects again.
+pub async fn link(State(app): St, headers: HeaderMap, Query(q): Query<LinkQuery>) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use std::convert::Infallible;
+    use std::time::Duration;
+    use tokio::sync::broadcast::{Receiver, error::RecvError};
+    if !authed(&app, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let ping = Duration::from_secs(q.ping.unwrap_or(540).clamp(30, 1800));
+    let hello = futures::stream::once(async { Ok::<_, Infallible>(Event::default().event("hello").data("1")) });
+    type Rx = Receiver<()>;
+    let state = (app.store.alarms_changed.subscribe(), app.mail.arrived.subscribe(), app.stopping.subscribe());
+    let changes = futures::stream::unfold(state, |(mut alarms, mut mail, mut stopping): (Rx, Rx, _)| async move {
+        if *stopping.borrow() {
+            return None;
+        }
+        // (Lagged: some came; closed: valet stops.)
+        let (mut a, mut m) = tokio::select! {
+            r = alarms.recv() => match r { Err(RecvError::Closed) => return None, _ => (true, false) },
+            r = mail.recv() => match r { Err(RecvError::Closed) => return None, _ => (false, true) },
+            _ = stopping.changed() => return None,
+        };
+        // Let a burst settle (an import, a sync's messages), then say it once.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        a |= drain(&mut alarms);
+        m |= drain(&mut mail);
+        let what: Vec<&str> = [(a, "alarms"), (m, "mail")].into_iter().filter(|(on, _)| *on).map(|(_, w)| w).collect();
+        Some((Ok(Event::default().event("changed").data(what.join(","))), (alarms, mail, stopping)))
+    });
+    use futures::StreamExt;
+    Sse::new(hello.chain(changes)).keep_alive(KeepAlive::new().interval(ping).text("ping")).into_response()
+}
+
+/// Takes what is waiting in `rx`; true if anything was (or was missed).
+fn drain(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut any = false;
+    while let Ok(()) | Err(TryRecvError::Lagged(_)) = rx.try_recv() {
+        any = true;
+    }
+    any
+}
+
 /// The app's badge (on a Mac's Dock, a phone's icon): new mail still unread.
 /// A device token works too (as for the agenda), so a desktop bar can show it.
 pub async fn badge(State(app): St, headers: HeaderMap) -> Response {

@@ -196,9 +196,14 @@ until stopped or snoozed; the app plays the alarm sound and vibrates itself,
 as a clock does, so Android can't silence them like a notification) for the alerts of patterns set to *Ring like an
 alarm*, and **reminders**, plain notifications, for those set to *A
 notification* (like [birthdays](#birthdays)). The phone sets them a week ahead
-from valet's list, so they go off offline too, and looks again every quarter of an hour (with its look for
-new mail, the phone asleep too), after a restart, and when a page opens: an event added or moved
-from another device rings on the phone if it was at least about 17 minutes ahead. How the alarm screen looks is set in Settings →
+from valet's list, so they go off offline too. It holds a connection to valet, which says at once
+when events, patterns or the alarm screen change, or mail comes in, and the phone then asks for them:
+push, without Google or Firebase. It shows as a silent notification, *Connected to valet* (its
+category can be turned off), and stays up while the phone sleeps once valet's battery use is
+*Unrestricted* (the app asks once). valet pings it as often as the network needs to keep a quiet
+connection, learned per kind of network, from every 9 minutes down to every 2. The phone also looks every
+quarter of an hour (with its look for new mail, the phone asleep too), after a restart, and when a page
+opens, so a change reaches it within about 17 minutes even when the connection is down. How the alarm screen looks is set in Settings →
 **Alarm screen**, the same for every alarm: a background (a picture, a GIF or a
 video, played without sound), framed by dragging it on a preview the phone's
 shape and zooming (it always fills the screen, whatever the phone); how much
@@ -206,8 +211,8 @@ it is darkened; the Stop and Snooze buttons' colours; and how long Snooze
 waits, its ▾ listing the other lengths (1, 2, 3, 5, 10, 20, 30, 45 minutes,
 1 hour). The phone keeps a copy of the background, so alarms show it offline.
 And **notifications of new mail**, as above: its
-window can't receive Web Push, so it asks valet about every quarter of an
-hour, which needs no Google account or Firebase (Android's settings for the
+window can't receive Web Push, so it is told on that connection (or asks every
+quarter of an hour), which needs no Google account or Firebase (Android's settings for the
 app turn them off: Notifications → New mail). It needs no Play Store and no
 developer account:
 

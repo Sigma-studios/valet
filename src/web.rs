@@ -57,6 +57,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/mail", get(mail_page))
         .route("/mail/status", get(mail_status))
         .route("/mail/new.json", get(push::new_mail))
+        .route("/app/events", get(push::link))
         .route("/mail/badge.json", get(push::badge))
         .route("/mail/recent.json", get(push::recent))
         .route("/push/subscribe", post(push::subscribe))

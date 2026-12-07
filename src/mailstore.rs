@@ -108,6 +108,8 @@ pub struct MailStore {
     conn: Mutex<Connection>,
     /// Something changed in some mailbox (sessions in IDLE re-check theirs).
     pub changed: broadcast::Sender<()>,
+    /// Mail came into an inbox (see `add_arrivals`): told to valet's Android app.
+    pub arrived: broadcast::Sender<()>,
     wake: Mutex<HashMap<String, Arc<Notify>>>,
     /// Per account: how far its sync has got.
     passes: Mutex<HashMap<String, Passes>>,
@@ -414,7 +416,7 @@ impl MailStore {
 
     fn with(conn: Connection) -> Result<MailStore> {
         conn.execute_batch(SCHEMA)?;
-        let store = MailStore { conn: Mutex::new(conn), changed: broadcast::channel(64).0, wake: Mutex::new(HashMap::new()), passes: Mutex::new(HashMap::new()), passed: watch::channel(()).0, hurry: Mutex::new(HashMap::new()), searchable: AtomicBool::new(false) };
+        let store = MailStore { conn: Mutex::new(conn), changed: broadcast::channel(64).0, arrived: broadcast::channel(16).0, wake: Mutex::new(HashMap::new()), passes: Mutex::new(HashMap::new()), passed: watch::channel(()).0, hurry: Mutex::new(HashMap::new()), searchable: AtomicBool::new(false) };
         {
             let c = store.db();
             c.execute(
@@ -1290,6 +1292,9 @@ impl MailStore {
         c.execute(&format!("DELETE FROM arrivals WHERE at < ?1 AND message NOT IN (SELECT a.message FROM {STILL_NEW})"), [t - 3 * 86400])?;
         for id in ids {
             c.execute("INSERT INTO arrivals (message, at) VALUES (?1, ?2)", params![id, t])?;
+        }
+        if !ids.is_empty() {
+            let _ = self.arrived.send(());
         }
         Ok(())
     }

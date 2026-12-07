@@ -1,5 +1,6 @@
 """Notifications of new mail, against GreenMail: the arrivals the Android
-app asks for (/mail/new.json), then, with CHROME_PUSH=1, real Web Push in a
+app asks for (/mail/new.json), what its held-open connection is told
+(/app/events: new mail, a change to what its alarms come from), then, with CHROME_PUSH=1, real Web Push in a
 headless Chrome (subscribed through the Settings page; valet pushes through
 Google's push service, so this needs the internet).
 
@@ -174,12 +175,53 @@ def chrome(s, out):
         b.close()
 
 
+def link(s):
+    """The Android app's connection: hello, then what changed, pinged meanwhile."""
+    import queue
+    import threading
+    import requests
+    check(requests.get(f"{WEB}/app/events").status_code == 401, "the app's connection needs a login")
+    got = queue.Queue()
+    r = s.get(f"{WEB}/app/events", params={"ping": 30}, stream=True, timeout=(5, 120))
+    check(r.ok and r.headers["content-type"].startswith("text/event-stream"), f"server-sent events: {r.status_code}")
+
+    def read():
+        event = None
+        try:
+            for line in r.iter_lines(decode_unicode=True):
+                if line.startswith(":"):
+                    got.put(("ping", line))
+                elif line.startswith("event: "):
+                    event = line[7:]
+                elif line.startswith("data: "):
+                    got.put((event, line[6:]))
+        except Exception:
+            pass  # closed at the end
+    threading.Thread(target=read, daemon=True).start()
+
+    def next_one(what, timeout=60):
+        try:
+            return got.get(timeout=timeout)
+        except queue.Empty:
+            check(False, f"{what}: nothing came")
+    check(next_one("hello", 10) == ("hello", "1"), "hello at once, so the app knows it's connected")
+
+    deliver("told at once")
+    s.post(f"{WEB}/mail/refresh")
+    check(next_one("new mail") == ("changed", "mail"), "new mail: told")
+    s.post(f"{WEB}/patterns", data={"name": "Soon", "tag": "soon", "alerts": "5m", "ring": "1"})
+    check(next_one("a pattern") == ("changed", "alarms"), "a pattern made: the alarms may change")
+    check(next_one("a ping", 45)[0] == "ping", "a ping within the interval asked for")
+    r.close()
+
+
 def main():
     from common import web
     m = valet_imap()
     wait(lambda: status(m, "INBOX") == 4, "both accounts synced")
     s = web()
     api(s)
+    link(s)
     if os.environ.get("CHROME_PUSH"):
         chrome(s, sys.argv[1])
 

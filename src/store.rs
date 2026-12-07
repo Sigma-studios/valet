@@ -17,7 +17,14 @@ use crate::ical::{self, Component};
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Something the phone's alarms come from was written: events,
+    /// calendars, patterns, choices, settings and files (the alarm screen's
+    /// look). Told to valet's Android app, which then asks for its alarms.
+    pub alarms_changed: tokio::sync::broadcast::Sender<()>,
 }
+
+/// The tables `alarms_changed` watches.
+const ALARM_TABLES: &[&str] = &["objects", "calendars", "patterns", "choices", "settings", "files"];
 
 #[derive(Clone, Debug)]
 pub struct Calendar {
@@ -194,13 +201,29 @@ impl Store {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         Self::schema(&conn)?;
-        Ok(Store { conn: Mutex::new(conn) })
+        Ok(Self::with(conn))
     }
 
     pub fn memory() -> Store {
         let conn = Connection::open_in_memory().unwrap();
         Self::schema(&conn).unwrap();
-        Store { conn: Mutex::new(conn) }
+        Self::with(conn)
+    }
+
+    /// The store on `conn`, its writes watched for `alarms_changed`.
+    fn with(conn: Connection) -> Store {
+        let alarms_changed = tokio::sync::broadcast::channel(16).0;
+        let tell = alarms_changed.clone();
+        let hooked = conn.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+            if ALARM_TABLES.contains(&table) {
+                // Nobody listening is fine.
+                let _ = tell.send(());
+            }
+        }));
+        if let Err(e) = hooked {
+            tracing::warn!("the phone won't be told at once of alarms changed: {e}");
+        }
+        Store { conn: Mutex::new(conn), alarms_changed }
     }
 
     fn schema(c: &Connection) -> rusqlite::Result<()> {
@@ -798,9 +821,22 @@ mod tests {
         )
         .unwrap();
         Store::schema(&conn).unwrap();
-        let s = Store { conn: Mutex::new(conn) };
+        let s = Store::with(conn);
         let colors: Vec<String> = s.patterns().into_iter().map(|p| p.color).collect();
         assert_eq!(colors, PATTERN_COLORS[..2]);
+    }
+
+    #[test]
+    fn writes_the_alarms_come_from_are_told() {
+        let s = store();
+        let mut rx = s.alarms_changed.subscribe();
+        s.create_token("Bar", false, 1).unwrap();
+        assert!(rx.try_recv().is_err(), "a token is nothing to the alarms");
+        s.set_setting("tz", "Europe/Paris").unwrap();
+        assert!(rx.try_recv().is_ok());
+        while rx.try_recv().is_ok() {}
+        s.save_pattern(None, "Meeting", "meeting", &[-12, -2]).unwrap();
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]
@@ -832,7 +868,7 @@ mod tests {
         )
         .unwrap();
         Store::schema(&conn).unwrap();
-        let s = Store { conn: Mutex::new(conn) };
+        let s = Store::with(conn);
         let t = s.tokens();
         assert_eq!((t.len(), t[0].name.as_str(), t[0].mail), (1, "Bar", false));
         Store::schema(&s.db()).unwrap();

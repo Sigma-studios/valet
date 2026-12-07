@@ -2,8 +2,9 @@
 //! not from the folder's first fetch) is an arrival. Browsers where
 //! notifications are on get it at once by Web Push (RFC 8030: the payload
 //! encrypted for the browser per RFC 8291, valet's request signed per
-//! RFC 8292); valet's Android app, whose window can't receive Web Push, asks
-//! for the arrivals since it last looked (`/mail/new.json`).
+//! RFC 8292); valet's Android app, whose window can't receive Web Push, is
+//! told on the connection it holds (`/app/events`) and asks for the arrivals
+//! since it last looked (`/mail/new.json`), every quarter of an hour too.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
