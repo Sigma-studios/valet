@@ -223,6 +223,13 @@ async fn main() -> Result<()> {
     if let Some(tz) = store.setting("tz").and_then(|z| calendar::zone(&z)) {
         calendar::set_default_zone(tz);
     }
+    // Alarms as the rules want them, marked: what an app changed while valet
+    // was older (or stopped) is set right.
+    match store.reapply(None) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("alarms set right in {n} events"),
+        Err(e) => tracing::warn!("alarms not checked: {e:#}"),
+    }
     let mail = MailStore::open(&data_dir.join("mail.db"))?;
     if mail.accounts().is_empty() {
         let from_env = accounts::from_env()?;

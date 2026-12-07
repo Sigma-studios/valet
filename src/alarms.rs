@@ -121,7 +121,11 @@ impl Rules<'_> {
             let ev = &cal.children[i];
             let current: Option<Vec<i64>> = alarms(ev).map(relative_trigger).collect();
             let wanted = sorted(desired.iter().map(|m| m * 60).collect());
-            if current.map(sorted).as_ref() == Some(&wanted) {
+            // The right times, but an app re-saved them without valet's mark
+            // (DAVx⁵ does, the event edited on a phone): marked again, as
+            // the Android app rings only marked alarms.
+            let marked = alarms(ev).all(|a| a.value(MARK).is_some_and(|t| t.eq_ignore_ascii_case(tag)));
+            if current.map(sorted).as_ref() == Some(&wanted) && marked {
                 continue;
             }
             let ev = &mut cal.children[i];
@@ -325,6 +329,18 @@ mod tests {
         let mut cal = event("Sync", "DTSTART:20261023T080000Z", &["-PT12M", "-PT2M"]);
         assert!(r.apply(&mut cal));
         assert_eq!(triggers(&cal), ["-P1D", "-PT3H"]);
+    }
+
+    #[test]
+    fn unmarked_copy_of_the_same_pattern_is_marked_again() {
+        let p = patterns();
+        let r = rules(&p, None);
+        // Meeting's alarms, re-saved by an app without the mark: same times.
+        let mut cal = event("Weekly", "DTSTART:20261207T100000Z", &["-PT12M", "-PT2M"]);
+        assert!(r.apply(&mut cal));
+        assert_eq!(triggers(&cal), ["-PT12M", "-PT2M"]);
+        assert!(alarms(&cal.children[0]).all(|a| a.value(MARK) == Some("meeting")));
+        assert!(!r.apply(&mut cal), "marked, it is left alone");
     }
 
     #[test]
