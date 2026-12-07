@@ -4,7 +4,10 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 
-/** A look for new mail (every quarter of an hour), or a notification's "Mark as read". */
+/**
+ * A look for new mail and at the alarms (every quarter of an hour, the phone
+ * asleep too), or a notification's "Mark as read".
+ */
 public class MailReceiver extends BroadcastReceiver {
     static final String CHECK = "app.valet.MAIL";
     static final String READ = "app.valet.READ";
@@ -16,7 +19,11 @@ public class MailReceiver extends BroadcastReceiver {
         new Thread(() -> {
             try {
                 if (READ.equals(intent.getAction())) Mail.markRead(app, intent.getLongExtra("message", 0), intent.getStringExtra("tag"));
-                else Mail.check(app);
+                else {
+                    Mail.check(app);
+                    // An event added or moved elsewhere rings here within the quarter of an hour.
+                    Alarms.refresh(app);
+                }
             } finally {
                 done.finish();
             }

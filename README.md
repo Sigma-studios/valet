@@ -196,8 +196,9 @@ until stopped or snoozed; the app plays the alarm sound and vibrates itself,
 as a clock does, so Android can't silence them like a notification) for the alerts of patterns set to *Ring like an
 alarm*, and **reminders**, plain notifications, for those set to *A
 notification* (like [birthdays](#birthdays)). The phone sets them a week ahead
-from valet's list, so they go off offline too, and looks again every few hours, after a restart, and when
-events or patterns change. How the alarm screen looks is set in Settings →
+from valet's list, so they go off offline too, and looks again every quarter of an hour (with its look for
+new mail, the phone asleep too), after a restart, and when a page opens: an event added or moved
+from another device rings on the phone if it was at least about 17 minutes ahead. How the alarm screen looks is set in Settings →
 **Alarm screen**, the same for every alarm: a background (a picture, a GIF or a
 video, played without sound), framed by dragging it on a preview the phone's
 shape and zooming (it always fills the screen, whatever the phone); how much

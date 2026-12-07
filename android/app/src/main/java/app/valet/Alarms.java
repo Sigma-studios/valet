@@ -29,7 +29,9 @@ import java.util.TimeZone;
  * The alarms to ring and the reminders to show: valet says which
  * (/calendar/alarms.json, the alerts of patterns marked to ring or to
  * notify, a week ahead) and the phone sets them, so they go off at their
- * minute, offline too. The last list is kept for restarts without a network.
+ * minute, offline too. It asks with every look for new mail (every quarter of
+ * an hour, see {@link Mail}), when a page opens, and every few hours in case
+ * those stop. The last list is kept for restarts without a network.
  */
 final class Alarms {
     private static final String TAG = "valet";
