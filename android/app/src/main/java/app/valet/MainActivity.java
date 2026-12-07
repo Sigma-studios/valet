@@ -16,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Message;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.WindowInsets;
@@ -167,6 +168,14 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Allow", (d, w) -> startActivity(new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:" + getPackageName()))))
                 .setNegativeButton("Not now", null)
                 .show();
+        } else if (!getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()) && !p.getBoolean("asked_battery", false)) {
+            p.edit().putBoolean("asked_battery", true).apply();
+            new AlertDialog.Builder(this)
+                .setTitle("Changes at once")
+                .setMessage("valet keeps a connection so that alarms and new mail reach this phone as soon as they change. To stay connected while the phone sleeps, it needs its battery use set to Unrestricted. Otherwise it looks every quarter of an hour.")
+                .setPositiveButton("Allow", (d, w) -> startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()))))
+                .setNegativeButton("Not now", null)
+                .show();
         }
     }
 
@@ -282,6 +291,7 @@ public class MainActivity extends Activity {
             if (url != null && !url.contains("/login")) {
                 Alarms.refreshSoon(MainActivity.this, url.contains("/patterns") || url.contains("/calendar") || url.contains("/alarm-screen"));
                 Mail.firstLook(MainActivity.this);
+                LinkService.keep(MainActivity.this, true);
             }
         }
     }

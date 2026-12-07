@@ -4,7 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 
-/** After a restart, an update, a time change, and every few hours: alarms again, and the looks for new mail. */
+/** After a restart, an update, a time change, and every few hours: alarms again, the looks for new mail, the connection to valet. */
 public class RefreshReceiver extends BroadcastReceiver {
     static final String PERIODIC = "app.valet.REFRESH";
 
@@ -16,6 +16,7 @@ public class RefreshReceiver extends BroadcastReceiver {
             try {
                 Alarms.refresh(app);
                 Mail.schedule(app);
+                LinkService.keep(app, false);
             } finally {
                 done.finish();
             }

@@ -20,6 +20,8 @@ public class MailReceiver extends BroadcastReceiver {
             try {
                 if (READ.equals(intent.getAction())) Mail.markRead(app, intent.getLongExtra("message", 0), intent.getStringExtra("tag"));
                 else {
+                    // Its connection kept (started again, or found dead while the phone slept).
+                    LinkService.keep(app, false);
                     Mail.check(app);
                     // An event added or moved elsewhere rings here within the quarter of an hour.
                     Alarms.refresh(app);
