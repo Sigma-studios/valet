@@ -21,11 +21,12 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * An alarm going off: a notification that keeps ringing (the alarm sound,
- * through Do Not Disturb's "alarms") until stopped or snoozed (for the
- * length set in valet, or one picked on the alarm screen), shown full
- * screen over the lock screen when allowed. Or, for patterns set to notify,
- * a plain notification (a birthday, tomorrow).
+ * An alarm going off: {@link RingService} rings it (the alarm sound, through
+ * Do Not Disturb's "alarms", and vibration) until stopped or snoozed (for the
+ * length set in valet, or one picked on the alarm screen), shown full screen
+ * over the lock screen when allowed. Should Android refuse the service, a
+ * notification that keeps ringing does instead. Or, for patterns set to
+ * notify, a plain notification (a birthday, tomorrow).
  */
 public class AlarmReceiver extends BroadcastReceiver {
     static final String RING = "app.valet.RING";
@@ -44,14 +45,22 @@ public class AlarmReceiver extends BroadcastReceiver {
         String action = intent.getAction() == null ? "" : intent.getAction();
         switch (action) {
             case RING:
-                if (about.getBoolean("notify")) remind(c, nm, about, at);
-                else ring(c, nm, id, about, at);
+                if (about.getBoolean("notify")) {
+                    remind(c, nm, about, at);
+                    break;
+                }
+                // Nobody there: it stops by itself after ten minutes (the service sees to it too).
+                c.getSystemService(AlarmManager.class).set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + RingService.LONGEST, action(c, STOP, id, about, at));
+                Intent alarm = new Intent().putExtras(about).putExtra("id", id).putExtra("at", at);
+                if (!RingService.ring(c, alarm)) ringByNotification(c, id, about, at);
                 break;
             case STOP:
                 nm.cancel(id);
+                RingService.stop(c, id);
                 break;
             case SNOOZE:
                 nm.cancel(id);
+                RingService.stop(c, id);
                 // The length picked from the alarm screen's list, else the one set for Snooze.
                 int minutes = intent.getIntExtra("minutes", 0);
                 if (minutes <= 0) minutes = Look.of(c).snoozeMinutes;
@@ -128,19 +137,23 @@ public class AlarmReceiver extends BroadcastReceiver {
         String text = about.getString("day") != null ? when : when.isEmpty() ? clock(c, about, at) : clock(c, about, at) + " · " + when;
         String tag = title(about) + "@" + at;
         Intent open = new Intent(c, MainActivity.class).putExtra("page", "/calendar").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        Notification n = new Notification.Builder(c, REMINDERS)
+        Notification.Builder n = new Notification.Builder(c, REMINDERS)
             .setSmallIcon(R.drawable.ic_notify)
             .setContentTitle(title(about))
             .setContentText(text)
             .setCategory(Notification.CATEGORY_REMINDER)
             .setShowWhen(true)
             .setAutoCancel(true)
-            .setContentIntent(PendingIntent.getActivity(c, tag.hashCode(), open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
-            .build();
-        nm.notify(tag, 0, n);
+            .setContentIntent(PendingIntent.getActivity(c, tag.hashCode(), open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+        Shade.post(c, REMINDERS, "reminders", "Reminders", R.drawable.ic_notify, "/calendar", tag, n);
     }
 
-    private static void ring(Context c, NotificationManager nm, int id, Bundle about, long at) {
+    /**
+     * When the service can't ring: a notification that rings on its own
+     * channel, in a group of its own (Android silences what it bundles).
+     */
+    static void ringByNotification(Context c, int id, Bundle about, long at) {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
         NotificationChannel ch = new NotificationChannel(CHANNEL, "Alarms", NotificationManager.IMPORTANCE_HIGH);
         ch.setDescription("Alerts of the patterns set to ring");
         AudioAttributes alarm = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
@@ -162,6 +175,7 @@ public class AlarmReceiver extends BroadcastReceiver {
             .setCategory(Notification.CATEGORY_ALARM)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOngoing(true)
+            .setGroup("alarm-" + id)
             .setFullScreenIntent(full, true)
             .setContentIntent(full)
             .addAction(new Notification.Action.Builder(null, "Stop", action(c, STOP, id, about, at)).build())
@@ -169,7 +183,5 @@ public class AlarmReceiver extends BroadcastReceiver {
             .build();
         n.flags |= Notification.FLAG_INSISTENT;
         nm.notify(id, n);
-        // Nobody there: it stops by itself after ten minutes.
-        c.getSystemService(AlarmManager.class).set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 10 * MINUTE, action(c, STOP, id, about, at));
     }
 }

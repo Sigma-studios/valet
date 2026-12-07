@@ -10,6 +10,11 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- An alarm rings from a foreground service (RingService), which plays
+         its sound itself; "system exempted" is the type for alarm apps. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:label="valet"
@@ -42,6 +47,11 @@
             android:theme="@style/Theme.Valet.Ring" />
 
         <receiver android:name=".AlarmReceiver" android:exported="false" />
+
+        <service
+            android:name=".RingService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted" />
 
         <receiver android:name=".MailReceiver" android:exported="false" />
 

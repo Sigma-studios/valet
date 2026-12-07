@@ -111,12 +111,12 @@ final class Mail {
             PendingIntent pi = PendingIntent.getBroadcast(c, tag.hashCode(), read, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             b.addAction(new Notification.Action.Builder(null, "Mark as read", pi).build());
         }
-        nm.notify(tag, 0, b.build());
+        Shade.post(c, CHANNEL, "mail", "New mail", R.drawable.ic_mail, "/inbox", tag, b);
     }
 
     /** Blocks: the notification goes, valet marks the message read. */
     static void markRead(Context c, long message, String tag) {
-        c.getSystemService(NotificationManager.class).cancel(tag, 0);
+        Shade.cancel(c, tag, "mail");
         String server = MainActivity.prefs(c).getString("server", null);
         if (server == null) return;
         try {

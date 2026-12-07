@@ -192,7 +192,8 @@ on a device stops its notifications.
 
 **Android**: `android/` is valet's own app, the same site in a window plus
 what a site can't do: **alarms that ring** (full screen over the lock screen,
-until stopped or snoozed) for the alerts of patterns set to *Ring like an
+until stopped or snoozed; the app plays the alarm sound and vibrates itself,
+as a clock does, so Android can't silence them like a notification) for the alerts of patterns set to *Ring like an
 alarm*, and **reminders**, plain notifications, for those set to *A
 notification* (like [birthdays](#birthdays)). The phone sets them a week ahead
 from valet's list, so they go off offline too, and looks again every few hours, after a restart, and when
