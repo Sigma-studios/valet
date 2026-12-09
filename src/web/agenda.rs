@@ -86,6 +86,9 @@ pub struct Item {
     /// A birthday's: the age it is, when its year is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub age: Option<i64>,
+    /// The link that joins its online meeting (Meet, Teams, Zoom…).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join: Option<String>,
 }
 
 fn moment(w: When, tz: chrono_tz::Tz) -> String {
@@ -126,6 +129,7 @@ pub fn items(app: &App, from: NaiveDate, days: i64, tz: chrono_tz::Tz, base: &st
                 url: format!("{base}/calendar#day/{}/{}/{}", day.format("%Y-%m-%d"), enc(&i.calendar), enc(&i.name)),
                 pending: i.unanswered,
                 age: i.age,
+                join: i.join.clone(),
             };
             (at, item)
         })

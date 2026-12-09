@@ -29,6 +29,7 @@ def main():
     second, third = monday + timedelta(days=7), monday + timedelta(days=14)
     ics = (
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:agenda-e2e\r\nSUMMARY:Sync\r\nLOCATION:Room 4\r\n"
+        "DESCRIPTION:Join with Google Meet: https://meet.google.com/abc-defg-hij\\nLearn more: https://support.google.com/meet\r\n"
         f"DTSTART;TZID=Europe/Paris:{ymd(monday)}T090000\r\nDTEND;TZID=Europe/Paris:{ymd(monday)}T093000\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n"
         f"BEGIN:VEVENT\r\nUID:agenda-e2e\r\nRECURRENCE-ID;TZID=Europe/Paris:{ymd(second)}T090000\r\nSUMMARY:Sync (moved)\r\n"
         f"DTSTART;TZID=Europe/Paris:{ymd(second)}T160000\r\nDTEND;TZID=Europe/Paris:{ymd(second)}T163000\r\nEND:VEVENT\r\n"
@@ -60,6 +61,7 @@ def main():
     e = sync[1]
     check(e["calendar"] == "Work" and re.fullmatch(r"#[0-9a-f]{6}", e["color"]) and e["location"] == "Room 4" and e["allDay"] is False and e["pending"] is False, f"its fields: {e}")
     check(e["url"] == f"{WEB}/calendar#day/{second.isoformat()}/work/agenda-e2e.ics", f"its link: {e['url']}")
+    check([x.get("join") for x in sync] == ["https://meet.google.com/abc-defg-hij"] * 3, f"its meeting's link, the moved one's from the series: {[x.get('join') for x in sync]}")
     starts = [datetime.fromisoformat(x["start"]) if not x["allDay"] else datetime.fromisoformat(x["start"]).replace(tzinfo=PARIS) for x in a["events"]]
     check(starts == sorted(starts), "by start")
     check(requests.get(f"{WEB}/api/agenda", params={"days": 400}, headers=bearer).json()["days"] == 62, "at most 62 days")

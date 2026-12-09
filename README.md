@@ -8,6 +8,12 @@ the native apps of every device.
   you chose, stored in the event itself, so they ring natively everywhere,
   even offline; on valet's Android app, they can ring like an alarm or
   notify. Birthdays have their own list and form, with the age they turn.
+  An event's online meeting (Google Meet, Teams, Zoom, Webex, Jitsi,
+  Whereby, GoTo, FaceTime, Slack huddles…) is found, so its card has a
+  *Join* button: from the calendar's own conference properties
+  (`X-GOOGLE-CONFERENCE`, `CONFERENCE`, Teams'), else the first link to the
+  meeting itself (not the service's help or options pages) in its URL,
+  place or notes, through Outlook's Safe Links and Google's redirects.
 - **Mail** (IMAP + SMTP): valet logs in to each of your mailboxes (Gmail,
   IONOS, Microsoft 365…), keeps a copy, and serves them all as one account,
   with one tree of folders you shape yourself (see [Folders](#folders)).
@@ -277,6 +283,7 @@ deleted and cancelled ones left out), each with:
 | `location` | when it has one |
 | `url` | opens it on valet's calendar page (the app, where installed) |
 | `pending` | an invitation not answered yet |
+| `join` | the link that joins its online meeting, when it has one (see Calendar, above) |
 
 Each device gets its own token, made in Settings → *Agenda tokens* and shown
 that once (valet keeps only its SHA-256), revoked there; the page says when each

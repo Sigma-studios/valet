@@ -69,7 +69,11 @@ dialog.cal-dlg { border:1px solid var(--line); border-radius:10px; background:va
 dialog.cal-dlg::backdrop { background:rgb(0 0 0 / .35); }
 dialog.cal-dlg h2 { margin:0 0 6px; font-size:18px; }
 dialog.cal-dlg .meta { color:var(--muted); font-size:14px; margin-bottom:8px; }
-dialog.cal-dlg .notes { white-space:pre-wrap; margin:8px 0; }
+dialog.cal-dlg .notes { white-space:pre-wrap; margin:8px 0; overflow-wrap:anywhere; }
+/* Its online meeting: a camera, the service's name. */
+dialog.cal-dlg .join { display:inline-flex; align-items:center; gap:7px; margin:2px 0 6px; padding:6px 12px; border-radius:6px; background:var(--accent); color:#fff; font-weight:600; font-size:14px; }
+dialog.cal-dlg .join:hover { text-decoration:none; filter:brightness(1.08); }
+dialog.cal-dlg .join .cam { width:18px; height:18px; background:currentColor; -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 6h11a2 2 0 0 1 2 2v2.5l4-3v9l-4-3V16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z'/%3E%3C/svg%3E") center/contain no-repeat; mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 6h11a2 2 0 0 1 2 2v2.5l4-3v9l-4-3V16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z'/%3E%3C/svg%3E") center/contain no-repeat; }
 dialog.cal-dlg form { display:flex; flex-direction:column; gap:10px; }
 dialog.cal-dlg .two { display:flex; gap:8px; flex-wrap:wrap; }
 dialog.cal-dlg .two label { flex:1; min-width:120px; }

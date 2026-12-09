@@ -9,6 +9,7 @@ mod ical;
 mod imapd;
 mod import;
 mod invites;
+mod join;
 mod mailstore;
 mod mime;
 mod mutf7;

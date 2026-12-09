@@ -329,6 +329,7 @@
         patternOf(e) ? [el('br'), alertBadge(e), alertNote(e)] : null,
         e.location ? [el('br'), '📍 ', e.location] : null,
         e.mail ? [el('br'), '✉️ ', el('a', { href: `/msg/${e.mail}` }, 'The invitation mail')] : null),
+      e.join ? joinLink(e.join) : null,
       e.unanswered ? answering(e, online) : null,
       e.notes ? el('div', { class: 'notes' }, e.notes) : null,
       el('div', { class: 'actions' },
@@ -337,6 +338,19 @@
         el('button', { disabled: !online, onclick: () => edit(e) }, e.repeats ? 'Edit the series' : 'Edit')),
       online ? null : el('p', { class: 'muted small' }, 'Offline: editing waits until you are back online.')].filter(Boolean));
     if (!dlg.open) dlg.showModal();
+  }
+
+  // Its online meeting (Meet, Teams, Zoom…), joined in a tab of the
+  // browser (from the desktop app too, which sends it there).
+  function service(url) {
+    const host = new URL(url).hostname;
+    const names = [['meet.google.com', 'Google Meet'], ['teams.', 'Teams'], ['zoom', 'Zoom'], ['webex.com', 'Webex'], ['jit.si', 'Jitsi'], ['8x8.vc', 'Jitsi'], ['whereby.com', 'Whereby'], ['goto', 'GoTo'], ['facetime.apple.com', 'FaceTime'], ['slack.com', 'Slack'], ['skype.com', 'Skype'], ['chime.aws', 'Chime']];
+    return (names.find(([k]) => host.includes(k)) || [null, host])[1];
+  }
+  function joinLink(url) {
+    let name;
+    try { name = service(url); } catch { return null; }
+    return el('a', { class: 'join', href: url, target: '_blank', rel: 'noopener', title: url }, el('span', { class: 'cam' }), `Join · ${name}`);
   }
 
   // An invitation not answered yet: answered here when valet got it by mail

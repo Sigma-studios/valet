@@ -64,6 +64,9 @@ pub struct Instance {
     /// The alert pattern it follows, for its badge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alert: Option<i64>,
+    /// The link that joins its online meeting (Meet, Teams, Zoom…).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join: Option<String>,
     /// Why: `tag`, `chosen` or `default`.
     #[serde(rename = "alertBy", skip_serializing_if = "Option::is_none")]
     pub alert_by: Option<&'static str>,
@@ -435,6 +438,11 @@ fn instances_where(o: &Object, from: i64, to: i64, me: &[String], keep: impl Fn(
     let Some(cal) = cals.first() else { return vec![] };
     let value = |occ: &Occurrence, name: &str| occ.event.value(name).or_else(|| occ.master.and_then(|m| m.value(name))).map(unescape);
     let text = |occ: &Occurrence, name: &str| value(occ, name).unwrap_or_default();
+    // Every value of a property (CONFERENCE comes in several), as `value`.
+    let all = |occ: &Occurrence, name: &str| {
+        let of = |c: &Component| c.props.iter().filter(|p| p.name == name).map(|p| unescape(&p.value)).collect::<Vec<_>>();
+        Some(of(occ.event)).filter(|v| !v.is_empty()).or_else(|| occ.master.map(of)).unwrap_or_default()
+    };
     occurrences_in(cal, from, to, default_zone())
         .into_iter()
         .filter(|occ| keep(&|name| value(occ, name)))
@@ -456,6 +464,7 @@ fn instances_where(o: &Object, from: i64, to: i64, me: &[String], keep: impl Fn(
             mail: None,
             alert: None,
             alert_by: None,
+            join: crate::join::link(|name| all(&occ, name)),
         })
         .collect()
 }
