@@ -64,6 +64,15 @@
   if (kept) {
     const at = Number(kept.content) ? new Date(Number(kept.content) * 1000).toLocaleString([], valetTime.opts({ day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })) + ` (${valetTime.label})` : '';
     banner(`Offline: this page is as it was${at ? ' on ' + at : ''}. Nothing can be sent or changed until you're back online.`);
+    // valet answering again (the network back, or a dead connection let
+    // go): the page as it is now. Online or not by the browser's word, which
+    // can be wrong both ways.
+    const retry = () => fetch('/sw.js', { method: 'HEAD', cache: 'no-store', signal: AbortSignal.timeout(5000) })
+      .then((r) => { if (r.ok) location.reload(); })
+      .catch(() => {});
+    setInterval(() => { if (!document.hidden) retry(); }, 5000);
+    window.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) retry(); });
   } else if (!navigator.onLine) {
     banner("You're offline: pages you opened before can still be read.");
   }
