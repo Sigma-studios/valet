@@ -159,7 +159,7 @@ def main():
     g.append("INBOX", None, None, invite)
     g.logout()
     wait(lambda: "Planning" in s.get(f"{WEB}/invitations").text, "the invitation is waiting")
-    planning = lambda: [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == "Planning"]
+    planning = lambda: [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == "Planning" and not e.get("refused")]
     check(planning() and planning()[0]["calendar"] == "invitations", "in the Invitations calendar meanwhile")
     dentist = [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == "Dentist"]
     check(planning()[0]["unanswered"] and not dentist[0]["unanswered"], "told apart as not answered yet; my own event isn't")
@@ -188,7 +188,7 @@ def main():
     g = gm_imap("test")
     g.append("INBOX", None, None, invite.replace(b"ignore-me@e2e", b"accept-me@e2e").replace(b"Planning", b"Retro"))
     g.logout()
-    retro = lambda: [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == "Retro"]
+    retro = lambda: [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == "Retro" and not e.get("refused")]
     wait(lambda: retro(), "the second invitation is on the calendar")
     check(retro()[0]["unanswered"] and retro()[0].get("invite"), "with the invitation to answer it")
     mail = retro()[0].get("mail")
@@ -228,7 +228,7 @@ def main():
     g = gm_imap("test")
     g.append("INBOX", None, None, invite.replace(b"ignore-me@e2e", b"skip-me@e2e").replace(b"Planning", b"Standup"))
     g.logout()
-    standup = lambda: [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == "Standup"]
+    standup = lambda: [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == "Standup" and not e.get("refused")]
     wait(lambda: standup(), "the third invitation is on the calendar")
     sent_before = len(gm_subjects("org", "INBOX"))
     r = s.post(f"{WEB}/calendar/invite", data={"invite": standup()[0]["invite"], "answer": "IGNORED", "calendar": ""})
@@ -237,6 +237,35 @@ def main():
     check(re.search(r"Standup.*?>ignored<", s.get(f"{WEB}/invitations?status=answered").text, re.S), "the Invitations page knows")
     time.sleep(2)
     check(len(gm_subjects("org", "INBOX")) == sent_before, "the organizer isn't told")
+
+    # Invitations whose event is in no calendar stay in the month's feed,
+    # flagged, for the page to draw when asked.
+    refused = lambda t: [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == t and e.get("refused")]
+    st = refused("Standup")
+    check(st and st[0]["refused"] == "ignored" and st[0]["calendar"] == "" and not st[0]["unanswered"] and st[0].get("invite"), f"an ignored invitation, flagged: {st}")
+    check(st[0].get("mail") and "Invitation: Standup" in s.get(f"{WEB}/msg/{st[0]['mail']}").text, "with the mail it came in")
+    pl = refused("Planning")
+    check(len(pl) == 1 and pl[0]["start"] == int(datetime(2099, 11, 5, 11, tzinfo=timezone.utc).timestamp()), f"as its latest version says: {pl}")
+    check(not refused("Retro") and not refused("Dentist"), "events in a calendar aren't")
+    r = s.post(f"{WEB}/calendar/invite", data={"invite": pl[0]["invite"], "answer": "DECLINED", "calendar": ""})
+    check(r.ok and refused("Planning")[0]["refused"] == "declined", f"declined after ignoring: {r.text}")
+    wait(lambda: "Declined: Planning" in gm_subjects("org", "INBOX"), "the organizer gets the decline")
+    r = s.post(f"{WEB}/calendar/invite", data={"invite": pl[0]["invite"], "answer": "ACCEPTED", "calendar": "calendar"})
+    check(r.ok and not refused("Planning"), f"accepted after all: {r.text}")
+    check(planning() and planning()[0]["calendar"] == "calendar" and not planning()[0]["unanswered"], "back in the calendar picked, answered")
+    wait(lambda: "Accepted: Planning" in gm_subjects("org", "INBOX"), "the organizer gets the answer")
+    r = s.post(f"{WEB}/calendar/event/delete", data={"calendar": "calendar", "name": retro()[0]["name"]})
+    check(r.ok and not retro() and refused("Retro") and refused("Retro")[0]["refused"] == "deleted", f"an accepted one deleted: {r.text}")
+    # A weekly one ignored: every occurrence, from the invitation.
+    g = gm_imap("test")
+    g.append("INBOX", None, None, invite.replace(b"ignore-me@e2e", b"weekly@e2e").replace(b"Planning", b"Weekly")
+             .replace(b"DTSTART:20991105T100000Z\r\nDTEND:20991105T110000Z", b"DTSTART:20991102T090000Z\r\nDTEND:20991102T093000Z\r\nRRULE:FREQ=WEEKLY;COUNT=10"))
+    g.logout()
+    weekly = lambda: [e for e in s.get(f"{WEB}/calendar/month/2099-11").json()["events"] if e["title"] == "Weekly" and not e.get("refused")]
+    wait(lambda: len(weekly()) == 5, "a weekly invitation, five times in November")
+    r = s.post(f"{WEB}/calendar/invite", data={"invite": weekly()[0]["invite"], "answer": "IGNORED", "calendar": ""})
+    wk = refused("Weekly")
+    check(r.ok and not weekly() and len(wk) == 5 and all(e["repeats"] and e["refused"] == "ignored" for e in wk), f"ignored: still five, flagged: {len(wk)}")
     m.logout()
 
     # Open pages are told of changes, to fetch their list again.
@@ -478,7 +507,7 @@ def filters(s, inbox):
     check(not listed(q="eport") and not listed(q="report zzz"), "not the middle of a word; nothing without every word")
     with_files = listed(attachment="1")
     check("filt-att" in with_files and "filt-old" not in with_files and "Invitation: Planning" not in with_files, f"with attachments (an invitation's .ics isn't one): {with_files}")
-    check(listed(invite="1") == {"Invitation: Planning", "Invitation: Retro", "Invitation: Standup"}, "invitations, not the answer to one")
+    check(listed(invite="1") == {"Invitation: Planning", "Invitation: Retro", "Invitation: Standup", "Invitation: Weekly"}, "invitations, not the answer to one")
     starred = listed(starred="1")
     check("filt-att" in starred and "filt-old" not in starred, "starred only")
     check("ahead" in listed(read="read") and "ahead" not in listed(read="unread") and "filt-att" in listed(read="unread"), "read, unread")

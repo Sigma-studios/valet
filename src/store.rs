@@ -38,7 +38,7 @@ pub struct Calendar {
     pub rev: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Object {
     pub calendar: String,
     pub name: String,

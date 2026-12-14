@@ -61,6 +61,10 @@ pub struct Instance {
     /// The mail that invitation came in, to open from its card.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mail: Option<i64>,
+    /// An invitation whose event is in no calendar, and why: `declined`,
+    /// `ignored` or `deleted`. Drawn only when asked, to see what came.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<&'static str>,
     /// The alert pattern it follows, for its badge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alert: Option<i64>,
@@ -462,6 +466,7 @@ fn instances_where(o: &Object, from: i64, to: i64, me: &[String], keep: impl Fn(
             unanswered: unanswered(occ.event, occ.master, me),
             invite: None,
             mail: None,
+            refused: None,
             alert: None,
             alert_by: None,
             join: crate::join::link(|name| all(&occ, name)),

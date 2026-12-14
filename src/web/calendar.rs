@@ -73,9 +73,8 @@ pub async fn month(State(app): St, headers: HeaderMap, Path(key): Path<String>) 
     }
     let mut mails: HashMap<String, Option<i64>> = HashMap::new();
     let patterns = app.store.patterns();
-    let events: Vec<calendar::Instance> = app
-        .store
-        .all_objects()
+    let objects = app.store.all_objects();
+    let mut events: Vec<calendar::Instance> = objects
         .iter()
         .flat_map(|o| {
             let inv = invites.get(&o.uid);
@@ -97,6 +96,32 @@ pub async fn month(State(app): St, headers: HeaderMap, Path(key): Path<String>) 
             found
         })
         .collect();
+    // The invitations whose event is in no calendar (declined, ignored,
+    // deleted), from what the invitation said: the page draws them only
+    // when asked.
+    let kept: std::collections::HashSet<&str> = objects.iter().map(|o| o.uid.as_str()).collect();
+    for inv in invites.values().filter(|i| !kept.contains(i.uid.as_str())) {
+        let mut cal = match crate::ical::parse(&inv.ics).ok().and_then(|mut c| c.pop()) {
+            Some(c) => c,
+            None => continue,
+        };
+        cal.props.retain(|p| p.name != "METHOD");
+        let sequence = cal.children.iter().find_map(|e| e.value("SEQUENCE")).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let object = crate::store::Object { calendar: String::new(), name: format!("invite-{}", inv.id), uid: inv.uid.clone(), data: cal.to_ics(), ..Default::default() };
+        let refused = match inv.response.as_deref() {
+            Some("DECLINED") => "declined",
+            Some("IGNORED") => "ignored",
+            _ => "deleted",
+        };
+        // Called off since: valet keeps the cancellation, not a copy to mark.
+        let called_off = app.mail.invite_superseded(&inv.account, &inv.uid, "REQUEST", sequence);
+        let mail = app.mail.message_with_id(&inv.account, &inv.message);
+        for mut i in calendar::instances(&object, from, to, &me) {
+            (i.refused, i.invite, i.mail, i.unanswered) = (Some(refused), Some(inv.id), mail, false);
+            i.cancelled |= called_off;
+            events.push(i);
+        }
+    }
     let calendars: Vec<_> = app.store.calendars().into_iter().map(|c| json!({ "id": c.id, "name": c.name, "color": c.color })).collect();
     // Its alerts said for timed and all-day events, for the badges' hover.
     let patterns: Vec<_> = patterns

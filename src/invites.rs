@@ -216,6 +216,16 @@ pub async fn respond(app: &App, id: i64, partstat: &str, calendar: Option<&str>,
         accounts::send(acc, &app.mail, &me, std::slice::from_ref(&inv.organizer), message.as_bytes()).await?;
     }
 
+    // Declined, ignored or deleted before, accepted now: back in the
+    // calendar, from the invitation, as one just arrived (moved below).
+    if partstat != "DECLINED" && app.store.find_uid(&inv.uid).is_none() {
+        let mut copy = cal.clone();
+        copy.props.retain(|p| p.name != "METHOD");
+        if app.store.calendar(CALENDAR).is_none() {
+            app.store.create_calendar(CALENDAR, "Invitations", Some("#f59e0b"))?;
+        }
+        app.store.put_object(CALENDAR, &name_for_uid(&inv.uid), &copy.to_ics(), false).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
     // The calendar copy.
     if let Some(o) = app.store.find_uid(&inv.uid) {
         if partstat == "DECLINED" {

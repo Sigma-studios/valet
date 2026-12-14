@@ -11,6 +11,10 @@
   const months = new Map(); // 'YYYY-MM' -> { data, offline } or { missing: true }
   let calendars = [], patterns = [];
   const hidden = new Set(JSON.parse(localStorage.getItem('valet.cal.hidden') || '[]'));
+  // Invitations whose event is in no calendar (declined, ignored, deleted):
+  // drawn faded when asked, to see what came.
+  let showRefused = localStorage.getItem('valet.cal.refused') === '1';
+  const REFUSED = { declined: 'You declined it', ignored: "You ignored it (the organizer wasn't told)", deleted: 'Its event was deleted from your calendars' };
   const fmt = (o) => new Intl.DateTimeFormat(lang, o);
   const fTime = fmt({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const fDay = fmt({ weekday: 'long', day: 'numeric', month: 'long' });
@@ -77,8 +81,9 @@
     }
   }
 
-  const color = (id) => (calendars.find((c) => c.id === id) || {}).color || '#3b82f6';
-  const calName = (id) => (calendars.find((c) => c.id === id) || {}).name || id;
+  // A refused invitation's calendar is none ('').
+  const color = (id) => (id === '' ? '#9ca3af' : (calendars.find((c) => c.id === id) || {}).color || '#3b82f6');
+  const calName = (id) => (id === '' ? 'In no calendar' : (calendars.find((c) => c.id === id) || {}).name || id);
 
   // The alert pattern an event follows: a bell in the pattern's color (on
   // its color when it rings like an alarm, struck out when silent).
@@ -113,7 +118,7 @@
         const s = e.allDay ? parseYmd(e.start) : T.wall(e.start * 1000);
         const f = e.allDay ? parseYmd(e.end) : T.wall(e.end * 1000);
         const key = `${e.calendar}/${e.name}/${s.getTime()}`;
-        if (seen.has(key) || hidden.has(e.calendar)) continue;
+        if (seen.has(key) || hidden.has(e.calendar) || (e.refused && !showRefused)) continue;
         seen.add(key);
         const overlap = f > s ? s < to && f > from : s >= from && s < to;
         if (overlap) out.push({ ...e, s, f });
@@ -150,6 +155,13 @@
         render();
       } }),
       el('span', { class: 'dot', style: `background:${c.color}` }), c.name)),
+      el('label', { title: 'Invitations whose event is in none of your calendars (declined, ignored or deleted), drawn faded: to see what you were invited to' },
+        el('input', { type: 'checkbox', checked: showRefused, onchange: (e) => {
+          showRefused = e.target.checked;
+          showRefused ? localStorage.setItem('valet.cal.refused', '1') : localStorage.removeItem('valet.cal.refused');
+          render();
+        } }),
+        el('span', { class: 'dot', style: `background:none;box-shadow:inset 0 0 0 1.5px ${color('')}` }), 'Refused invitations'),
       // What the badges' colors stand for.
       patterns.length ? el('a', { class: 'cal-patterns', href: '/patterns', title: 'Alert patterns: change their colors' },
         patterns.map((p) => el('span', {}, badge(p, `${p.name}: ${alertsText(p, false)}`), p.name))) : null);
@@ -167,13 +179,16 @@
   // A birthday says the age it is.
   const label = (e) => (e.title || '(no title)') + (e.age != null ? ` · ${e.age}` : '');
   const hover = (e) => (e.allDay ? label(e) : `${label(e)}\n${T.note(e.start * 1000)}`) + (e.unanswered ? '\nNot answered yet' : '')
+    + (e.refused ? `\n${REFUSED[e.refused]}` : '') + (e.cancelled ? '\nCancelled' : '')
     + (patternOf(e) ? `\n${alertNote(e)}` : '');
 
-  // Invitations not answered yet are drawn hollow, in their calendar's color.
+  // Invitations not answered yet are drawn hollow, in their calendar's
+  // color; refused ones hollow and faded; cancelled events struck out.
+  const kind = (e) => (e.unanswered ? ' unanswered' : '') + (e.refused ? ' unanswered refused' : '') + (e.cancelled ? ' cancelled' : '');
   function chip(e, day) {
     const startsHere = !e.allDay && sameDay(e.s, day);
     return el('span', {
-      class: 'chip' + (e.allDay ? ' allday' : '') + (e.unanswered ? ' unanswered' : ''),
+      class: 'chip' + (e.allDay ? ' allday' : '') + kind(e),
       style: `--c:${color(e.calendar)}`,
       title: hover(e),
       onclick: (ev) => { ev.stopPropagation(); show(e); },
@@ -258,7 +273,7 @@
       for (const p of layout(placed)) {
         const w = 100 / p.cols;
         col.append(el('div', {
-          class: 'ev' + (p.e.unanswered ? ' unanswered' : ''),
+          class: 'ev' + kind(p.e),
           style: `top:${p.top}px; height:${p.height - 2}px; left:calc(${p.col * w}% + 1px); width:calc(${w}% - 3px); --c:${color(p.e.calendar)}`,
           title: hover(p.e),
           onclick: (ev) => { ev.stopPropagation(); show(p.e); },
@@ -330,12 +345,13 @@
         e.location ? [el('br'), '📍 ', e.location] : null,
         e.mail ? [el('br'), '✉️ ', el('a', { href: `/msg/${e.mail}` }, 'The invitation mail')] : null),
       e.join ? joinLink(e.join) : null,
-      e.unanswered ? answering(e, online) : null,
+      e.refused ? el('p', { class: 'small' }, `${REFUSED[e.refused]}: it isn't in your calendar.`, e.cancelled ? ' The organizer has since cancelled it.' : '') : null,
+      e.unanswered || (e.refused && e.invite && !e.cancelled) ? answering(e, online) : null,
       e.notes ? el('div', { class: 'notes' }, e.notes) : null,
       el('div', { class: 'actions' },
-        el('button', { class: 'plain left', disabled: !online, onclick: () => remove(e) }, 'Delete'),
+        e.refused ? null : el('button', { class: 'plain left', disabled: !online, onclick: () => remove(e) }, 'Delete'),
         el('button', { type: 'button', style: 'background:var(--card);color:var(--fg);border:1px solid var(--line)', onclick: () => dlg.close() }, 'Close'),
-        el('button', { disabled: !online, onclick: () => edit(e) }, e.repeats ? 'Edit the series' : 'Edit')),
+        e.refused ? null : el('button', { disabled: !online, onclick: () => edit(e) }, e.repeats ? 'Edit the series' : 'Edit')),
       online ? null : el('p', { class: 'muted small' }, 'Offline: editing waits until you are back online.')].filter(Boolean));
     if (!dlg.open) dlg.showModal();
   }
@@ -354,7 +370,8 @@
   }
 
   // An invitation not answered yet: answered here when valet got it by mail
-  // (the organizer gets the reply), else from where it came.
+  // (the organizer gets the reply), else from where it came. A refused one
+  // can be answered again: accepted, it's back in the calendar.
   function answering(e, online) {
     if (!e.invite) return el('p', { class: 'small' }, 'Not answered yet: answer it from your mail or calendar app.');
     const mine = calendars.filter((c) => c.id !== 'invitations');
@@ -385,10 +402,13 @@
     const button = (a, label, attrs = {}) => el('button', { type: 'button', disabled: !online, onclick: (ev) => answer(a, ev.currentTarget), ...attrs }, label);
     const row = el('div', { class: 'row' }, el('label', {}, 'Put it in', cal),
       pat ? el('label', { title: "The alert pattern its alerts follow; Automatic: the calendar's default, or alerts it came with" }, 'Alerts', pat) : null,
-      button('ACCEPTED', 'Accept'), button('TENTATIVE', 'Maybe'), button('DECLINED', 'Decline', { class: 'plain' }),
-      button('IGNORED', 'Ignore', { class: 'plain', title: "Dismiss it without answering: it leaves the calendar, the organizer isn't told" }));
+      button('ACCEPTED', 'Accept'), button('TENTATIVE', 'Maybe'),
+      e.refused === 'declined' ? null : button('DECLINED', 'Decline', { class: 'plain' }),
+      e.refused ? null : button('IGNORED', 'Ignore', { class: 'plain', title: "Dismiss it without answering: it leaves the calendar, the organizer isn't told" }));
     return el('div', { class: 'answer' },
-      el('p', { class: 'small' }, 'Not answered yet: the organizer gets your answer by email (Ignore tells them nothing).'),
+      el('p', { class: 'small' }, e.refused
+        ? 'Changed your mind? Accept or Maybe puts it back in your calendar; the organizer gets your answer by email.'
+        : 'Not answered yet: the organizer gets your answer by email (Ignore tells them nothing).'),
       row, err);
   }
 
