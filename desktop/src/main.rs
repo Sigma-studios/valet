@@ -12,6 +12,7 @@
 mod address;
 mod instance;
 mod mail;
+mod network;
 mod raise;
 
 use instance::Launch;
@@ -59,6 +60,8 @@ enum UserEvent {
     Look,
     Title(String),
     Downloaded { path: Option<std::path::PathBuf>, ok: bool },
+    /// An address came or went (network.rs).
+    Addresses,
 }
 
 struct Args {
@@ -150,6 +153,14 @@ fn main() {
         }
     }
 
+    let mut addresses = network::Addresses::now();
+    network::watch({
+        let proxy = proxy.clone();
+        move || {
+            let _ = proxy.send_event(UserEvent::Addresses);
+        }
+    });
+
     let mut mail = mail::Mail::new(&data);
     let mut zoom = 1.0;
     event_loop.run(move |event, _, control_flow| {
@@ -198,6 +209,11 @@ fn main() {
                 }
             },
             Event::UserEvent(UserEvent::Downloaded { path, ok }) => downloaded(path, ok),
+            Event::UserEvent(UserEvent::Addresses) => {
+                if addresses.gone() {
+                    network::drop_connections(&webview.webview());
+                }
+            }
             Event::UserEvent(UserEvent::Ipc(body)) => {
                 let Ok(message) = serde_json::from_str::<serde_json::Value>(&body) else { return };
                 if let Some(answer) = message.get("mail") {

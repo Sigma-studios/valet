@@ -2354,6 +2354,7 @@ dependencies = [
  "cosmic-protocols",
  "dirs 6.0.0",
  "gtk",
+ "libc",
  "notify-rust",
  "serde",
  "serde_json",
