@@ -29,9 +29,21 @@ const badge = (n) => {
   if (!nav.setAppBadge) return Promise.resolve();
   return (n > 0 ? nav.setAppBadge(n) : nav.clearAppBadge()).catch(() => {});
 };
-const recount = () => fetch('/mail/badge.json', { cache: 'no-store' })
-  .then((r) => (r.ok ? r.json().then((j) => badge(j.badge)) : r.status === 401 && badge(0)))
-  .catch(() => {});
+// The badge again, and the notifications of mail no longer new (read here
+// or elsewhere, moved, deleted) closed, as an open page does too (app.js).
+const recount = async () => {
+  try {
+    const shown = await self.registration.getNotifications();
+    const ids = [...new Set(shown.flatMap((n) => n.data?.messages || []))];
+    const r = await fetch(`/mail/badge.json${ids.length ? `?shown=${ids.join(',')}` : ''}`, { cache: 'no-store' });
+    if (r.status === 401) return badge(0);
+    if (!r.ok) return;
+    const j = await r.json();
+    const gone = new Set(j.gone || []);
+    for (const n of shown) if (n.data?.messages?.length && n.data.messages.every((id) => gone.has(id))) n.close();
+    await badge(j.badge);
+  } catch (_) {}
+};
 
 const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
@@ -113,12 +125,12 @@ const ICON = PRECACHE.find((u) => u.includes('icon-192.png'));
 self.addEventListener('push', (e) => {
   let n = {};
   try { n = e.data ? e.data.json() : {}; } catch (_) {}
-  const opts = { body: n.body || '', tag: n.tag || 'mail', icon: ICON, timestamp: Date.now(), data: { url: n.url || '/inbox', message: n.message } };
+  const opts = { body: n.body || '', tag: n.tag || 'mail', icon: ICON, timestamp: Date.now(), data: { url: n.url || '/inbox', message: n.message, messages: n.messages || [] } };
   if (n.message) opts.actions = [{ action: 'read', title: 'Mark as read' }];
   e.waitUntil(Promise.all([
     self.registration.showNotification(n.account ? `${n.title || 'valet'} · ${n.account}` : n.title || 'valet', opts),
     typeof n.badge === 'number' ? badge(n.badge) : null,
-  ]));
+  ]).then(() => n.tag !== 'test' && recount()));
 });
 
 // Opens the message in valet's window if there is one, else in a new one.

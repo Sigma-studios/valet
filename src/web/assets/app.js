@@ -18,12 +18,23 @@
   // The app's badge (a Mac's Dock): new mail still unread. Pushes set it
   // too; an open page, on any page and even hidden, follows what is read
   // meanwhile, from any app (told by /mail/events, the webmail's own
-  // connection where there is one).
-  if ('setAppBadge' in navigator && !window.ValetApp && !location.pathname.startsWith('/login')) {
-    const count = () => fetch('/mail/badge.json', { cache: 'no-store' }).then(async (r) => {
-      const n = r.ok ? (await r.json()).badge : r.status === 401 ? 0 : null;
-      if (n !== null) await (n > 0 ? navigator.setAppBadge(n) : navigator.clearAppBadge());
-    }).catch(() => {});
+  // connection where there is one). And the notifications of new mail it no
+  // longer is (read, here or elsewhere; moved, deleted) close.
+  const notified = 'serviceWorker' in navigator && window.Notification && Notification.permission === 'granted';
+  if (('setAppBadge' in navigator || notified) && !window.ValetApp && !location.pathname.startsWith('/login')) {
+    const count = async () => {
+      try {
+        const reg = notified ? await navigator.serviceWorker.getRegistration() : null;
+        const shown = reg ? await reg.getNotifications() : [];
+        const ids = [...new Set(shown.flatMap((n) => n.data?.messages || []))];
+        const r = await fetch(`/mail/badge.json${ids.length ? `?shown=${ids.join(',')}` : ''}`, { cache: 'no-store' });
+        const j = r.ok ? await r.json() : r.status === 401 ? { badge: 0 } : null;
+        if (!j) return;
+        const gone = new Set(j.gone || []);
+        for (const n of shown) if (n.data?.messages?.length && n.data.messages.every((id) => gone.has(id))) n.close();
+        if ('setAppBadge' in navigator) await (j.badge > 0 ? navigator.setAppBadge(j.badge) : navigator.clearAppBadge());
+      } catch (_) {}
+    };
     // One count at a time; changes told during one make one more after it.
     let counting = null, again = false;
     const recount = () => {

@@ -36,6 +36,9 @@ pub struct Note {
     pub url: String,
     /// The message (its real row, to mark read), none for several.
     pub message: Option<i64>,
+    /// The messages it tells of (real rows): once none is new any more (read,
+    /// moved, deleted), the Android app takes it away (see `/mail/new.json`).
+    pub messages: Vec<i64>,
     /// The app's badge after it (see `MailStore::badge`), in pushes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<u32>,
@@ -84,6 +87,7 @@ pub fn notes(app: &App, ids: &[i64]) -> Vec<Note> {
                 account: a.account,
                 url: a.url,
                 message: Some(a.id),
+                messages: vec![a.id],
                 badge: None,
             })
             .collect();
@@ -92,7 +96,7 @@ pub fn notes(app: &App, ids: &[i64]) -> Vec<Note> {
     if all.len() > 5 {
         body.push(format!("…and {} more", all.len() - 5));
     }
-    vec![Note { tag: "mail".into(), title: format!("{} new messages", all.len()), body: body.join("\n"), account: String::new(), url: "/inbox".into(), message: None, badge: None }]
+    vec![Note { tag: "mail".into(), title: format!("{} new messages", all.len()), body: body.join("\n"), account: String::new(), url: "/inbox".into(), message: None, messages: all.iter().map(|a| a.id).collect(), badge: None }]
 }
 
 struct About {

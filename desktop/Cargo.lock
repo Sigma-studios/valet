@@ -2363,6 +2363,7 @@ dependencies = [
  "wayland-protocols",
  "webkit2gtk",
  "wry",
+ "zbus",
 ]
 
 [[package]]

@@ -1,7 +1,10 @@
 //! New mail, told. The window can't receive Web Push as a browser does, so
 //! while valet runs (its window open or not) it asks valet every minute what
 //! came into the inboxes since it last looked, as the Android app does
-//! (/mail/new.json), and shows it as valet words it.
+//! (/mail/new.json), and shows it as valet words it. A notification closes
+//! once the mail it tells of is read (on another device too), moved or
+//! deleted: each look says which messages are shown, valet which of them are
+//! no longer new.
 
 use notify_rust::Hint;
 use notify_rust::Notification;
@@ -18,6 +21,9 @@ pub struct NewMail {
     pub last: i64,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// Of the messages shown, those no longer new.
+    #[serde(default)]
+    pub gone: Vec<i64>,
 }
 
 /// One notification, as valet words it (valet's `notify::Note`).
@@ -33,6 +39,9 @@ pub struct Note {
     pub url: String,
     /// The message, to mark read; none for several.
     pub message: Option<i64>,
+    /// The messages it tells of.
+    #[serde(default)]
+    pub messages: Vec<i64>,
 }
 
 /// What was clicked on a notification.
@@ -44,8 +53,12 @@ pub enum Clicked {
 
 /// The script that asks valet, from the page so that its login goes along.
 /// It answers through the IPC channel, as `{"mail": …}`.
-pub fn look_script(after: Option<i64>) -> String {
-    let query = after.map(|a| format!("?after={a}")).unwrap_or_default();
+pub fn look_script(after: Option<i64>, shown: &[i64]) -> String {
+    let mut params: Vec<String> = after.map(|a| format!("after={a}")).into_iter().collect();
+    if !shown.is_empty() {
+        params.push(format!("shown={}", shown.iter().map(i64::to_string).collect::<Vec<_>>().join(",")));
+    }
+    let query = if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) };
     format!(
         "fetch('/mail/new.json{query}', {{ credentials: 'same-origin', cache: 'no-store' }})\
          .then((r) => r.ok ? r.json() : null)\
@@ -63,8 +76,8 @@ pub struct Mail {
     file: PathBuf,
     /// The last arrival seen; none until valet told it, the first time.
     pub after: Option<i64>,
-    /// The notification shown for each tag, to replace it.
-    shown: HashMap<String, u32>,
+    /// The notification shown for each tag (to replace it), and the messages it tells of.
+    shown: HashMap<String, (u32, Vec<i64>)>,
 }
 
 impl Mail {
@@ -74,9 +87,28 @@ impl Mail {
         Self { file, after, shown: HashMap::new() }
     }
 
-    /// What valet answered. The notes are shown unless `quiet` (the window
-    /// is in front, where the new mail shows itself).
+    /// The messages the notifications shown tell of.
+    pub fn shown(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self.shown.values().flat_map(|(_, m)| m.iter().copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// What valet answered. The notifications of mail no longer new close;
+    /// the notes are shown unless `quiet` (the window is in front, where the
+    /// new mail shows itself).
     pub fn answered(&mut self, mail: NewMail, quiet: bool, clicked: impl Fn(Clicked) + Clone + Send + 'static) {
+        let gone: Vec<(String, u32)> = self
+            .shown
+            .iter()
+            .filter(|(_, (_, m))| !m.is_empty() && m.iter().all(|id| mail.gone.contains(id)))
+            .map(|(tag, (id, _))| (tag.clone(), *id))
+            .collect();
+        for (tag, id) in gone {
+            self.shown.remove(&tag);
+            close(id);
+        }
         // The first look only learns where valet's list is.
         if self.after.is_some() && !quiet {
             for note in mail.notes {
@@ -102,12 +134,12 @@ impl Mail {
         if note.message.is_some() {
             n.action("read", "Mark as read");
         }
-        if let Some(id) = self.shown.get(&note.tag) {
+        if let Some((id, _)) = self.shown.get(&note.tag) {
             n.id(*id);
         }
         match n.show() {
             Ok(handle) => {
-                self.shown.insert(note.tag.clone(), handle.id());
+                self.shown.insert(note.tag.clone(), (handle.id(), note.messages.clone()));
                 std::thread::spawn(move || {
                     handle.wait_for_action(|action| match action {
                         "default" => clicked(Clicked::Open(note.url.clone())),
@@ -122,6 +154,25 @@ impl Mail {
             }
             Err(e) => eprintln!("valet: new mail not shown: {e}"),
         }
+    }
+}
+
+/// Closes notification `id` (the desktop's notification server, on D-Bus).
+fn close(id: u32) {
+    let r = zbus::block_on(async {
+        let c = zbus::Connection::session().await?;
+        c.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "CloseNotification",
+            &(id,),
+        )
+        .await?;
+        Ok::<_, zbus::Error>(())
+    });
+    if let Err(e) = r {
+        eprintln!("valet: notification not closed: {e}");
     }
 }
 
@@ -144,8 +195,9 @@ mod tests {
 
     #[test]
     fn the_first_look_asks_without_after() {
-        assert!(look_script(None).contains("'/mail/new.json'"));
-        assert!(look_script(Some(5)).contains("'/mail/new.json?after=5'"));
+        assert!(look_script(None, &[]).contains("'/mail/new.json'"));
+        assert!(look_script(Some(5), &[]).contains("'/mail/new.json?after=5'"));
+        assert!(look_script(Some(5), &[3, 4]).contains("'/mail/new.json?after=5&shown=3,4'"));
     }
 
     #[test]
@@ -154,7 +206,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut mail = Mail::new(&dir);
         assert_eq!(mail.after, None);
-        mail.answered(NewMail { last: 9, notes: Vec::new() }, false, |_| {});
+        mail.answered(NewMail { last: 9, notes: Vec::new(), gone: Vec::new() }, false, |_| {});
         assert_eq!(Mail::new(&dir).after, Some(9));
         std::fs::remove_dir_all(&dir).unwrap();
     }

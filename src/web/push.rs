@@ -76,6 +76,7 @@ pub async fn test(State(app): St, headers: HeaderMap, Json(e): Json<Endpoint>) -
         account: String::new(),
         url: "/settings".into(),
         message: None,
+        messages: Vec::new(),
         badge: None,
     };
     match notify::send(&app, &p, &note).await {
@@ -98,11 +99,15 @@ pub async fn remove(State(app): St, headers: HeaderMap, Form(e): Form<Endpoint>)
 #[derive(Deserialize)]
 pub struct After {
     after: Option<i64>,
+    /// The messages the app's notifications tell of, comma-separated.
+    shown: Option<String>,
 }
 
 /// For valet's Android app: what came in since arrival `after` (none
 /// without it: the app just learns where the list is), and the last
-/// arrival's number, to ask from next time.
+/// arrival's number, to ask from next time. Of the messages `shown`, those
+/// no longer new (read, here or elsewhere; moved or deleted) are `gone`: the
+/// app takes their notifications away.
 pub async fn new_mail(State(app): St, headers: HeaderMap, Query(q): Query<After>) -> Response {
     if !authed(&app, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -112,7 +117,18 @@ pub async fn new_mail(State(app): St, headers: HeaderMap, Query(q): Query<After>
         Some(after) if after < last => notify::notes(&app, &app.mail.arrivals_after(after)),
         _ => Vec::new(),
     };
-    Json(serde_json::json!({ "last": last, "notes": notes })).into_response()
+    Json(serde_json::json!({ "last": last, "notes": notes, "gone": gone(&app, q.shown.as_deref()) })).into_response()
+}
+
+/// Of the messages `shown` (ids, comma-separated), those no longer new: their
+/// notifications go.
+fn gone(app: &crate::App, shown: Option<&str>) -> Vec<i64> {
+    let shown: Vec<i64> = shown.unwrap_or("").split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    let new = app.mail.still_new();
+    shown.into_iter().filter(|id| !new.contains(id)).collect()
 }
 
 #[derive(Deserialize)]
@@ -123,8 +139,9 @@ pub struct LinkQuery {
 
 /// For valet's Android app, held open so it learns of changes at once rather
 /// than by asking (server-sent events): `hello` first, then `changed` with
-/// what changed, `alarms` (what its alarms come from) and/or `mail` (mail
-/// come into an inbox); the app then asks as before (alarms.json,
+/// what changed, `alarms` (what its alarms come from), `mail` (mail come into
+/// an inbox) and/or `read` (mail that was new is no longer: read, here or
+/// elsewhere, moved or deleted); the app then asks as before (alarms.json,
 /// new.json). A comment every `ping` seconds keeps the phone's network from
 /// dropping the quiet connection (and tells the app it is alive). Ends when
 /// valet stops; the app connects again.
@@ -132,33 +149,63 @@ pub async fn link(State(app): St, headers: HeaderMap, Query(q): Query<LinkQuery>
     use axum::response::sse::{Event, KeepAlive, Sse};
     use std::convert::Infallible;
     use std::time::Duration;
-    use tokio::sync::broadcast::{Receiver, error::RecvError};
+    use tokio::sync::broadcast::error::RecvError;
     if !authed(&app, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let ping = Duration::from_secs(q.ping.unwrap_or(540).clamp(30, 1800));
     let hello = futures::stream::once(async { Ok::<_, Infallible>(Event::default().event("hello").data("1")) });
-    type Rx = Receiver<()>;
-    let state = (app.store.alarms_changed.subscribe(), app.mail.arrived.subscribe(), app.stopping.subscribe());
-    let changes = futures::stream::unfold(state, |(mut alarms, mut mail, mut stopping): (Rx, Rx, _)| async move {
-        if *stopping.borrow() {
-            return None;
+    let state = Link {
+        alarms: app.store.alarms_changed.subscribe(),
+        arrived: app.mail.arrived.subscribe(),
+        changed: app.mail.changed.subscribe(),
+        stopping: app.stopping.subscribe(),
+        new: app.mail.still_new(),
+        app,
+    };
+    let changes = futures::stream::unfold(state, |mut s: Link| async move {
+        loop {
+            if *s.stopping.borrow() {
+                return None;
+            }
+            // (Lagged: some came; closed: valet stops.)
+            let (mut a, mut m, mut c) = tokio::select! {
+                r = s.alarms.recv() => match r { Err(RecvError::Closed) => return None, _ => (true, false, false) },
+                r = s.arrived.recv() => match r { Err(RecvError::Closed) => return None, _ => (false, true, false) },
+                r = s.changed.recv() => match r { Err(RecvError::Closed) => return None, _ => (false, false, true) },
+                _ = s.stopping.changed() => return None,
+            };
+            // Let a burst settle (an import, a sync's messages), then say it once.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            a |= drain(&mut s.alarms);
+            m |= drain(&mut s.arrived);
+            c |= drain(&mut s.changed);
+            // Told only when some new mail is no longer, not of every change
+            // to the mail, so as not to wake the phone for nothing.
+            let mut read = false;
+            if c || m {
+                let now = s.app.mail.still_new();
+                read = s.new.iter().any(|id| !now.contains(id));
+                s.new = now;
+            }
+            let what: Vec<&str> = [(a, "alarms"), (m, "mail"), (read, "read")].into_iter().filter(|(on, _)| *on).map(|(_, w)| w).collect();
+            if !what.is_empty() {
+                return Some((Ok(Event::default().event("changed").data(what.join(","))), s));
+            }
         }
-        // (Lagged: some came; closed: valet stops.)
-        let (mut a, mut m) = tokio::select! {
-            r = alarms.recv() => match r { Err(RecvError::Closed) => return None, _ => (true, false) },
-            r = mail.recv() => match r { Err(RecvError::Closed) => return None, _ => (false, true) },
-            _ = stopping.changed() => return None,
-        };
-        // Let a burst settle (an import, a sync's messages), then say it once.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        a |= drain(&mut alarms);
-        m |= drain(&mut mail);
-        let what: Vec<&str> = [(a, "alarms"), (m, "mail")].into_iter().filter(|(on, _)| *on).map(|(_, w)| w).collect();
-        Some((Ok(Event::default().event("changed").data(what.join(","))), (alarms, mail, stopping)))
     });
     use futures::StreamExt;
     Sse::new(hello.chain(changes)).keep_alive(KeepAlive::new().interval(ping).text("ping")).into_response()
+}
+
+/// What the app's connection listens to, and the mail new when it last looked.
+struct Link {
+    alarms: tokio::sync::broadcast::Receiver<()>,
+    arrived: tokio::sync::broadcast::Receiver<()>,
+    changed: tokio::sync::broadcast::Receiver<()>,
+    stopping: tokio::sync::watch::Receiver<bool>,
+    new: std::collections::HashSet<i64>,
+    app: std::sync::Arc<crate::App>,
 }
 
 /// Takes what is waiting in `rx`; true if anything was (or was missed).
@@ -171,13 +218,22 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
     any
 }
 
-/// The app's badge (on a Mac's Dock, a phone's icon): new mail still unread.
-/// A device token works too (as for the agenda), so a desktop bar can show it.
-pub async fn badge(State(app): St, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+pub struct Shown {
+    /// The messages a browser's notifications tell of, comma-separated.
+    shown: Option<String>,
+}
+
+/// The app's badge (on a Mac's Dock, a phone's icon): new mail still unread,
+/// and, of the messages `shown`, those `gone` (no longer new), whose
+/// notifications the browser closes. A device token works too (as for the
+/// agenda), so a desktop bar can show it.
+pub async fn badge(State(app): St, headers: HeaderMap, Query(q): Query<Shown>) -> Response {
     if super::agenda::bearer(&app, &headers) == Access::Nothing && !authed(&app, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({ "badge": app.mail.badge() }))).into_response()
+    let body = serde_json::json!({ "badge": app.mail.badge(), "gone": gone(&app, q.shown.as_deref()) });
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 /// The messages `recent` gives unless asked, and the most it gives.

@@ -25,8 +25,11 @@ def deliver(subject, user="test", seen=False, frm="Ann Lee <ann@else.org>"):
     g.logout()
 
 
-def new(s, after=None):
-    r = s.get(f"{WEB}/mail/new.json", params={} if after is None else {"after": after})
+def new(s, after=None, shown=None):
+    params = {} if after is None else {"after": after}
+    if shown:
+        params["shown"] = ",".join(map(str, shown))
+    r = s.get(f"{WEB}/mail/new.json", params=params)
     assert r.ok, r.status_code
     return r.json()
 
@@ -41,7 +44,7 @@ def api(s):
     import requests
     check(requests.get(f"{WEB}/mail/new.json").status_code == 401, "the list of arrivals needs a login")
     first = new(s)
-    check(first == {"last": 0, "notes": []}, f"the first fetch of each folder tells of nothing: {first}")
+    check(first == {"last": 0, "notes": [], "gone": []}, f"the first fetch of each folder tells of nothing: {first}")
     check(requests.get(f"{WEB}/mail/badge.json").status_code == 401, "the badge needs a login")
     check(badge(s) == 0, "the mail there before, unread or not, isn't in the badge")
 
@@ -70,6 +73,8 @@ def api(s):
     got = wait(lambda: new(s, last)["notes"], "four at once")
     check(len(got) == 1 and got[0]["title"] == "4 new messages" and got[0]["tag"] == "mail" and got[0]["message"] is None, f"several at once: one note for them all: {got}")
     check(got[0]["body"].count("Ann Lee: batch") == 4 and got[0]["url"] == "/inbox", "listing each")
+    batch = got[0]["messages"]
+    check(len(batch) == 4, f"the messages it tells of, so the app can take it away once they're read: {batch}")
     last = new(s)["last"]
 
     deliver("to be read")
@@ -79,9 +84,15 @@ def api(s):
     check(before >= 5, f"the badge counts the new mail still unread: {before}")
     listed = re.findall(r'name="id" value="(\d+)"', s.get(f"{WEB}/box/{node_id(s, 'INBOX')}", params={"read": "new"}).text)
     check(len(listed) == before, f"the Filter's New lists what it counts ({len(listed)})")
+    check(n["messages"] == [n["message"]], f"one message, its own: {n['messages']}")
+    shown = batch + n["messages"]
+    check(new(s, None, shown)["gone"] == [], "all still new: no notification to take away")
     check(s.post(f"{WEB}/msg/{n['message']}/seen").status_code == 204, "Mark as read (the notification's action)")
     check(badge(s) == before - 1, "read: out of the badge")
     check(new(s, last)["notes"] == [], "read since: no longer told of")
+    check(new(s, None, shown)["gone"] == [n["message"]], "of those shown, the one read is gone (the app takes its notification away)")
+    r = s.get(f"{WEB}/mail/badge.json", params={"shown": ",".join(map(str, shown))}).json()
+    check(r["gone"] == [n["message"]] and r["badge"] == before - 1, f"the badge says so too, for browsers: {r}")
     return new(s)["last"]
 
 
@@ -156,6 +167,13 @@ def chrome(s, out):
             b.settle(1)
             got = [n for n in shown() if n[1].startswith("pushed one")]
         check(got and got[0][0] == "Carl Mo · Test", f"new mail: pushed and shown as a notification: {got}")
+        pushed = new(s, new(s)["last"] - 1)["notes"][0]["message"]
+        s.post(f"{WEB}/msg/{pushed}/seen")
+        end = time.time() + 15
+        while time.time() < end and any(n[1].startswith("pushed one") for n in shown()):
+            b.settle(0.5)
+        check(not any(n[1].startswith("pushed one") for n in shown()), "read from another app: an open page closes its notification")
+        check(any(n[2] == "test" for n in shown()), "the test's, of no message, stays")
         badges(b, s)
         check(not b.errors, f"no script errors: {b.errors}")
 
@@ -209,6 +227,21 @@ def link(s):
     deliver("told at once")
     s.post(f"{WEB}/mail/refresh")
     check(next_one("new mail") == ("changed", "mail"), "new mail: told")
+    told = new(s, new(s)["last"] - 1)["notes"][0]["message"]
+    check(s.post(f"{WEB}/msg/{told}/seen").status_code == 204, "read in valet (on the computer)")
+    check(next_one("read here") == ("changed", "read"), "new mail read: told, so the phone takes its notification away")
+    deliver("read in another client")
+    s.post(f"{WEB}/mail/refresh")
+    check(next_one("more mail") == ("changed", "mail"), "more new mail: told")
+    g = gm_imap("test")
+    g.select("INBOX")
+    found = g.search(None, "SUBJECT", '"read in another client"')[1][0].split()
+    g.store(found[0], "+FLAGS", "(\\Seen)")
+    g.logout()
+    s.post(f"{WEB}/mail/refresh")
+    check(next_one("read elsewhere") == ("changed", "read"), "new mail read in another client: told too")
+    s.post(f"{WEB}/mail/refresh")
+    s.post(f"{WEB}/mail/refresh")
     s.post(f"{WEB}/patterns", data={"name": "Soon", "tag": "soon", "alerts": "5m", "ring": "1"})
     check(next_one("a pattern") == ("changed", "alarms"), "a pattern made: the alarms may change")
     check(next_one("a ping", 45)[0] == "ping", "a ping within the interval asked for")

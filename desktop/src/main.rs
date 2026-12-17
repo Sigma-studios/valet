@@ -194,7 +194,7 @@ fn main() {
                 if let Some(s) = s.as_deref()
                     && address::ours(s, &here)
                 {
-                    let _ = webview.evaluate_script(&mail::look_script(mail.after));
+                    let _ = webview.evaluate_script(&mail::look_script(mail.after, &mail.shown()));
                 }
             }
             Event::UserEvent(UserEvent::Clicked(clicked)) => match clicked {

@@ -191,7 +191,8 @@ make one notification. The app's badge (on a Mac, in the Dock) counts that
 new mail while it is unread in its inbox: read, filed or deleted, from any
 app, it no longer counts, and older unread mail never does. While valet is
 open, on any page, even in the background, it follows within a second or two;
-closed, the next push or opening valet sets it right. They come by Web Push, encrypted for the browser
+closed, the next push or opening valet sets it right. The notifications of mail
+read, filed or deleted since, from any app, close the same way. They come by Web Push, encrypted for the browser
 through its vendor's push service (valet makes its own VAPID key, kept in
 `valet.db`). The same page lists the devices where they're on; logging out
 on a device stops its notifications.
@@ -218,7 +219,9 @@ waits, its ▾ listing the other lengths (1, 2, 3, 5, 10, 20, 30, 45 minutes,
 1 hour). The phone keeps a copy of the background, so alarms show it offline.
 And **notifications of new mail**, as above: its
 window can't receive Web Push, so it is told on that connection (or asks every
-quarter of an hour), which needs no Google account or Firebase (Android's settings for the
+quarter of an hour), which needs no Google account or Firebase. A message read, filed or
+deleted elsewhere (on the computer, in another mail app) takes its notification away at once,
+told on that connection too (Android's settings for the
 app turn them off: Notifications → New mail). It needs no Play Store and no
 developer account:
 
@@ -244,7 +247,8 @@ on a phone: the site in a window that the desktop frames like every other
 Write switching the open window, never both). One valet runs at a time:
 `valet-desktop calendar` brings the open window forward on the calendar.
 Closing the window keeps valet running, to tell of **new mail** as the Android
-app does (it asks every minute: the window can't receive Web Push), and
+app does (it asks every minute: the window can't receive Web Push; a
+notification closes once its mail is read, filed or deleted, from any app), and
 Ctrl+Q quits; `valet-desktop --background` starts it hidden, with the session.
 Links in mail open in the browser, downloads go to Downloads. It asks for
 valet's address the first time (or `--server`, or `VALET_URL`). It runs

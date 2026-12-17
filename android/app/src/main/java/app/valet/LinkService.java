@@ -29,7 +29,8 @@ import java.util.concurrent.Executors;
 
 /**
  * A connection held to valet (/app/events), so the phone learns at once
- * that what its alarms come from changed, or that mail came in: as Google's
+ * that what its alarms come from changed, that mail came in, or that mail
+ * was read elsewhere (its notification then goes): as Google's
  * push would tell it, without Google. valet only says what changed; the
  * phone then asks as it always has (alarms.json, new.json).
  *
@@ -178,7 +179,7 @@ public class LinkService extends Service {
                             Log.i(TAG, "link up, ping " + ping + " s on " + t);
                             fetch(true, true);
                         } else if ("changed".equals(event)) {
-                            fetch(data.contains("alarms"), data.contains("mail"));
+                            fetch(data.contains("alarms"), data.contains("mail") || data.contains("read"));
                         }
                         event = null;
                     }

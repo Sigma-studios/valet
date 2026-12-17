@@ -17,3 +17,4 @@ webkit2gtk = "3"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wry = "0.58"
+zbus = { version = "6", default-features = false, features = ["proxy"] }
