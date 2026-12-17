@@ -2795,6 +2795,9 @@ struct Draft {
     /// draft last saved), minus those in `drop`.
     carry: Option<i64>,
     drop: Vec<usize>,
+    /// Attachments unticked earlier, set aside (see `MailStore::set_aside`),
+    /// and whether each is ticked again.
+    aside: Vec<(i64, bool)>,
     /// The saved draft this replaces.
     draft_id: Option<i64>,
     replying: Option<i64>,
@@ -2929,13 +2932,29 @@ fn draft_for(app: &App, q: &ComposeQuery) -> Draft {
     d
 }
 
-/// The names of the attachments a draft carries along.
-fn carried(app: &App, d: &Draft) -> Vec<(usize, String)> {
+/// The attachments of message `carry`, by their place in it: name, content
+/// type, bytes.
+fn carry_files(app: &App, carry: Option<i64>) -> Vec<(usize, File)> {
     use mail_parser::MimeHeaders;
-    let Some((_, src, _)) = d.carry.and_then(|c| locate(app, c)) else { return vec![] };
+    let Some((_, src, _)) = carry.and_then(|c| locate(app, c)) else { return vec![] };
     let raw = app.mail.blob(&src.blob).unwrap_or_default();
     let Some(m) = parse(&raw) else { return vec![] };
-    m.attachments().enumerate().filter(|(i, _)| !d.drop.contains(i)).map(|(i, a)| (i, a.attachment_name().unwrap_or("attachment").to_string())).collect()
+    m.attachments()
+        .enumerate()
+        .map(|(i, a)| {
+            let ct = a.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream"))).unwrap_or_default();
+            (i, (a.attachment_name().unwrap_or("attachment").to_string(), ct, a.contents().to_vec()))
+        })
+        .collect()
+}
+
+/// The names of the attachments message `carry` brings along.
+fn carried(app: &App, carry: Option<i64>) -> Vec<(usize, String)> {
+    use mail_parser::MimeHeaders;
+    let Some((_, src, _)) = carry.and_then(|c| locate(app, c)) else { return vec![] };
+    let raw = app.mail.blob(&src.blob).unwrap_or_default();
+    let Some(m) = parse(&raw) else { return vec![] };
+    m.attachments().enumerate().map(|(i, a)| (i, a.attachment_name().unwrap_or("attachment").to_string())).collect()
 }
 
 const EDITOR_CSS: &str = r#"
@@ -2977,15 +2996,22 @@ const EDITOR_SCRIPT: &str = r#"
   form.addEventListener('input', () => { dirty = true; });
   form.addEventListener('change', () => { dirty = true; });
   const carried = form.querySelector('.carried');
-  const show = names => {
+  // Each attachment offered: a hidden field says it's listed, its box
+  // (ticked to go) whether it goes.
+  const row = (listed, box, i, n, on) => {
+    const l = document.createElement('label');
+    const h = document.createElement('input');
+    h.type = 'hidden'; h.name = listed; h.value = i;
+    const c = document.createElement('input');
+    c.type = 'checkbox'; c.name = box; c.value = i; c.checked = on;
+    c.title = 'Ticked, it goes with the message';
+    l.append(h, c, ' 📎 ' + n);
+    carried.append(l);
+  };
+  const show = (names, aside) => {
     carried.innerHTML = '';
-    names.forEach(([i, n]) => {
-      const l = document.createElement('label');
-      const c = document.createElement('input');
-      c.type = 'checkbox'; c.name = 'drop'; c.value = i; c.title = 'Leave out';
-      l.append('📎 ' + n + ' ', c, ' leave out');
-      carried.append(l);
-    });
+    names.forEach(([i, n]) => row('carried', 'keep', i, n, true));
+    (aside || []).forEach(([i, n]) => row('aside', 'take', i, n, false));
   };
   async function save() {
     if (!dirty || saving || sending) return saving;
@@ -3000,7 +3026,7 @@ const EDITOR_SCRIPT: &str = r#"
         form.elements.draft_id.value = j.draft;
         form.elements.carry.value = j.draft;
         if (hadFiles) form.elements.files.value = '';
-        show(j.attachments);
+        show(j.attachments, j.aside);
         status.textContent = 'Draft saved ' + new Date().toLocaleTimeString([], valetTime.opts({ hour: '2-digit', minute: '2-digit' }));
         status.title = valetTime.note(Date.now());
       } catch (e) {
@@ -3314,8 +3340,21 @@ fn compose_view(app: &App, d: &Draft, err: Option<&str>) -> Response {
                     div.editor contenteditable="true" autofocus[!d.to.is_empty()] { (PreEscaped(&d.html)) }
                 }
                 div.carried.small {
-                    @for (i, name) in carried(app, d) {
-                        label { "📎 " (name) " " input type="checkbox" name="drop" value=(i) title="Leave out"; " leave out" }
+                    @for (i, name) in carried(app, d.carry) {
+                        label {
+                            input type="hidden" name="carried" value=(i);
+                            input type="checkbox" name="keep" value=(i) checked[!d.drop.contains(&i)] title="Ticked, it goes with the message";
+                            " 📎 " (name)
+                        }
+                    }
+                    @for &(id, on) in &d.aside {
+                        @if let Some(name) = app.mail.aside_name(id) {
+                            label {
+                                input type="hidden" name="aside" value=(id);
+                                input type="checkbox" name="take" value=(id) checked[on] title="Ticked, it goes with the message";
+                                " 📎 " (name)
+                            }
+                        }
                     }
                 }
                 label { "Attach files" input type="file" name="files" multiple; }
@@ -3352,12 +3391,17 @@ fn saves_sent(acc: &Account) -> bool {
     smtp.contains("gmail.com") || smtp.contains("office365.com") || smtp.contains("outlook.com")
 }
 
-type Files = Vec<(String, String, Vec<u8>)>;
+/// An attachment: its name, content type and bytes.
+type File = (String, String, Vec<u8>);
+type Files = Vec<File>;
 
 /// The compose form, and the buttons pressed.
 async fn read_form(mut form: Multipart) -> (Draft, Files, std::collections::HashMap<String, String>) {
     let mut fields: std::collections::HashMap<String, String> = Default::default();
-    let mut drop = Vec::new();
+    // Each carried attachment comes with a box, ticked to keep it; an
+    // unticked box isn't sent, so what goes is told apart from what's listed.
+    let (mut carried, mut keep) = (Vec::<usize>::new(), Vec::<usize>::new());
+    let (mut aside, mut take) = (Vec::<i64>::new(), Vec::<i64>::new());
     let mut files: Files = Vec::new();
     while let Ok(Some(field)) = form.next_field().await {
         let name = field.name().unwrap_or("").to_string();
@@ -3369,13 +3413,20 @@ async fn read_form(mut form: Multipart) -> (Draft, Files, std::collections::Hash
                 files.push((filename, ctype, data.to_vec()));
             }
         } else if let Ok(v) = field.text().await {
-            if name == "drop" {
-                drop.extend(v.parse::<usize>().ok());
+            if name == "carried" {
+                carried.extend(v.parse::<usize>().ok());
+            } else if name == "keep" {
+                keep.extend(v.parse::<usize>().ok());
+            } else if name == "aside" {
+                aside.extend(v.parse::<i64>().ok());
+            } else if name == "take" {
+                take.extend(v.parse::<i64>().ok());
             } else {
                 fields.insert(name, v);
             }
         }
     }
+    let drop = carried.into_iter().filter(|i| !keep.contains(i)).collect();
     let get = |k: &str| fields.get(k).cloned().unwrap_or_default();
     let draft = Draft {
         from: get("from"),
@@ -3388,6 +3439,7 @@ async fn read_form(mut form: Multipart) -> (Draft, Files, std::collections::Hash
         references: get("references"),
         carry: get("carry").parse().ok(),
         drop,
+        aside: aside.into_iter().map(|i| (i, take.contains(&i))).collect(),
         draft_id: get("draft_id").parse().ok(),
         replying: get("replying").parse().ok(),
     };
@@ -3398,10 +3450,12 @@ pub async fn send(State(app): St, headers: HeaderMap, form: Multipart) -> Respon
     guard!(app, headers);
     let (draft, files, fields) = read_form(form).await;
     let inbox = format!("/box/{}", app.mail.all_inboxes());
+    let aside: Vec<i64> = draft.aside.iter().map(|&(id, _)| id).collect();
     if fields.contains_key("discard") {
         if let Some(d) = draft.draft_id {
             let _ = forget_draft(&app, d);
         }
+        app.mail.forget_aside(&aside);
         return back(&inbox, Some("Discarded."), None);
     }
     match deliver(&app, &draft, files).await {
@@ -3412,6 +3466,7 @@ pub async fn send(State(app): St, headers: HeaderMap, form: Multipart) -> Respon
             if let Some(d) = draft.draft_id {
                 let _ = forget_draft(&app, d);
             }
+            app.mail.forget_aside(&aside);
             back(&inbox, Some(&format!("Sent from {name}.")), None)
         }
         Err(e) => compose_view(&app, &draft, Some(&format!("Not sent: {e:#}"))),
@@ -3562,17 +3617,25 @@ pub async fn save_draft(State(app): St, headers: HeaderMap, form: Multipart) -> 
             },
         };
         let id = app.mail.append_row(folder, &message.formatted(), &["\\Draft".into(), "\\Seen".into()], crate::mailstore::now())?;
+        // What's unticked stays offered, though not in the draft: its bytes
+        // are set aside, as the draft they're in goes.
+        let mut aside: Vec<i64> = draft.aside.iter().filter(|(_, on)| !on).map(|&(id, _)| id).collect();
+        for (_, (name, ct, data)) in carry_files(&app, draft.carry).into_iter().filter(|(i, _)| draft.drop.contains(i)) {
+            aside.push(app.mail.set_aside(&name, &ct, &data)?);
+        }
         if let Some(old) = draft.draft_id.filter(|&o| o != id) {
             forget_draft(&app, old)?;
         }
         app.mail.waker(&acc.id).notify_one();
-        anyhow::Ok(id)
+        // Ticked again, they're in the draft now.
+        app.mail.forget_aside(&draft.aside.iter().filter(|(_, on)| *on).map(|&(id, _)| id).collect::<Vec<_>>());
+        anyhow::Ok((id, aside))
     }
     .await;
     match saved {
-        Ok(id) => {
-            let names: Vec<(usize, String)> = carried(&app, &Draft { carry: Some(id), ..Default::default() });
-            axum::Json(serde_json::json!({ "draft": id, "attachments": names })).into_response()
+        Ok((id, aside)) => {
+            let aside: Vec<(i64, String)> = aside.into_iter().filter_map(|i| Some((i, app.mail.aside_name(i)?))).collect();
+            axum::Json(serde_json::json!({ "draft": id, "attachments": carried(&app, Some(id)), "aside": aside })).into_response()
         }
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(serde_json::json!({ "error": format!("{e:#}") }))).into_response(),
     }
@@ -3613,20 +3676,8 @@ fn build(app: &App, d: &Draft, mut files: Files, draft: bool) -> anyhow::Result<
     }
     let domain = d.from.rsplit_once('@').map(|(_, h)| h.to_string()).unwrap_or_else(|| "valet".into());
     b = b.message_id(Some(format!("<{}@{domain}>", uuid::Uuid::new_v4().simple())));
-    let mut all: Files = Vec::new();
-    if let Some((_, src, _)) = d.carry.and_then(|c| locate(app, c)) {
-        let raw = app.mail.blob(&src.blob).unwrap_or_default();
-        if let Some(m) = parse(&raw) {
-            use mail_parser::MimeHeaders;
-            for (i, a) in m.attachments().enumerate() {
-                if d.drop.contains(&i) {
-                    continue;
-                }
-                let ct = a.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream"))).unwrap_or_default();
-                all.push((a.attachment_name().unwrap_or("attachment").to_string(), ct, a.contents().to_vec()));
-            }
-        }
-    }
+    let mut all: Files = carry_files(app, d.carry).into_iter().filter(|(i, _)| !d.drop.contains(i)).map(|(_, f)| f).collect();
+    all.extend(d.aside.iter().filter(|(_, on)| *on).filter_map(|&(id, _)| app.mail.aside(id)));
     all.append(&mut files);
     let text = mail_parser::decoders::html::html_to_text(&d.html);
     let body = MultiPart::alternative_plain_html(text.trim_end().to_string(), format!("<!doctype html><html><body>{}</body></html>", d.html));

@@ -463,9 +463,9 @@ mod tests {
         assert_eq!(body, serde_json::json!({ "error": "this token can't read mail" }));
 
         // The badge and the agenda still take either token.
-        assert_eq!(badge(State(app.clone()), headers(Some(&agenda))).await.status(), StatusCode::OK);
-        assert_eq!(badge(State(app.clone()), headers(Some(&mail))).await.status(), StatusCode::OK);
-        assert_eq!(badge(State(app.clone()), headers(None)).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(badge(State(app.clone()), headers(Some(&agenda)), Query(Shown { shown: None })).await.status(), StatusCode::OK);
+        assert_eq!(badge(State(app.clone()), headers(Some(&mail)), Query(Shown { shown: None })).await.status(), StatusCode::OK);
+        assert_eq!(badge(State(app.clone()), headers(None), Query(Shown { shown: None })).await.status(), StatusCode::UNAUTHORIZED);
 
         // Turned on, the agenda's token reads mail; turned off, no longer.
         let id = app.store.tokens().iter().find(|t| t.name == "agenda bar").unwrap().id;

@@ -294,6 +294,7 @@ def main():
     # After storage (Settings shows what's used, worked out at most every minute).
     search_delay(s, inbox)
     mail_rules(s, inbox)
+    unticked_attachments(s, sys.argv[1] if len(sys.argv) > 1 else None)
     if len(sys.argv) > 1 and os.access(__import__("cdp").CHROME, os.X_OK):
         scrolling(s, sys.argv[1])
         phone_reading(s, sys.argv[1])
@@ -812,6 +813,63 @@ def mail_rules(s, inbox):
     wait(lambda: {"seen-1", "seen-2"} <= set(gm_subjects("test", "Bosses")), "both at the provider")
     for sender in ("@old.test", "vip@old.test", "m@msg.test"):
         s.post(f"{WEB}/rules/{rule(sender)}/delete")
+
+
+def unticked_attachments(s, out):
+    """An attachment unticked in the compose form stays offered, unticked,
+    as the draft is saved again and again without it; ticked again, it's back
+    in the draft. A message that isn't sent shows the boxes as they were."""
+    form = lambda **f: [(k, (None, str(v))) for k, vs in f.items() for v in (vs if isinstance(vs, list) else [vs])]
+    base = dict(**{"from": "org@local.test"}, to="x@y.z", subject="untick-1", html="<p>hi</p>")
+    r = s.post(f"{WEB}/compose/draft", files=form(**base) + [("files", ("a.txt", b"A", "text/plain")), ("files", ("b.txt", b"B", "text/plain"))])
+    j = r.json()
+    check(j["attachments"] == [[0, "a.txt"], [1, "b.txt"]] and j["aside"] == [], f"a draft with two files: {j}")
+    d1 = j["draft"]
+    j = s.post(f"{WEB}/compose/draft", files=form(**base, draft_id=d1, carry=d1, carried=[0, 1], keep=1)).json()
+    check(j["attachments"] == [[0, "b.txt"]] and [n for _, n in j["aside"]] == ["a.txt"], f"a.txt unticked: out of the draft, still offered: {j}")
+    d2, aside = j["draft"], j["aside"][0][0]
+    j = s.post(f"{WEB}/compose/draft", files=form(**base, draft_id=d2, carry=d2, carried=0, keep=0, aside=aside)).json()
+    check(j["attachments"] == [[0, "b.txt"]] and j["aside"] == [[aside, "a.txt"]], f"saved again, the draft it came from gone, still offered: {j}")
+    d3 = j["draft"]
+    page = s.post(f"{WEB}/compose", files=form(**{**base, "to": ""}, draft_id=d3, carry=d3, carried=0, keep=0, aside=aside)).text
+    check("Not sent" in page and re.search(rf'name="aside" value="{aside}"><input type="checkbox" name="take" value="{aside}" title=', page)
+          and re.search(r'name="keep" value="0" checked', page), "not sent: the page shows b.txt ticked, a.txt not")
+    j = s.post(f"{WEB}/compose/draft", files=form(**base, draft_id=d3, carry=d3, carried=0, keep=0, aside=aside, take=aside)).json()
+    check(j["attachments"] == [[0, "b.txt"], [1, "a.txt"]] and j["aside"] == [], f"ticked again, a.txt is back in the draft: {j}")
+    def drafts():
+        g = gm_imap("org")
+        try:
+            g.select("Drafts")
+            return len(g.search(None, "SUBJECT", '"untick-1"')[1][0].split())
+        finally:
+            g.logout()
+    wait(lambda: drafts() == 1, "each save replaced the one before: one untick-1 draft at GreenMail")
+    from cdp import CHROME, Browser
+    if not out or not os.access(CHROME, os.X_OK):
+        return
+    b = Browser(os.path.join(out, "chrome-untick"), port=9338)
+    b.go(f"{WEB}/login")
+    b.js(f"document.querySelector('input[name=password]').value = {os.environ['VALET_PASSWORD']!r}; document.querySelector('form').submit()")
+    b.settle(1.5)
+    b.go(f"{WEB}/compose?draft={j['draft']}", 1.5)
+    boxes = lambda: b.js("JSON.stringify([...document.querySelectorAll('.carried label')].map(l => [l.textContent.trim(), l.querySelector('input[type=checkbox]').checked]))")
+    check(boxes() == '[["📎 b.txt",true],["📎 a.txt",true]]', f"in the page, a box each, ticked: {boxes()}")
+
+    def saved(what):
+        b.js("document.querySelector('form .status').textContent = ''; document.querySelector('[data-save]').click()")
+        end = time.time() + 10
+        while time.time() < end and not b.js("document.querySelector('form .status').textContent.startsWith('Draft saved')"):
+            b.settle(0.2)
+        check(b.js("document.querySelector('form .status').textContent.startsWith('Draft saved')"), what)
+    box = lambda n: f"[...document.querySelectorAll('.carried label')].find(l => l.textContent.includes('{n}')).querySelector('input[type=checkbox]')"
+    b.js(f"{box('a.txt')}.click()")
+    saved("a.txt unticked, the draft saved")
+    check(boxes() == '[["📎 b.txt",true],["📎 a.txt",false]]', f"a.txt is still there, unticked: {boxes()}")
+    b.js(f"{box('a.txt')}.click()")
+    saved("ticked again, saved")
+    check(boxes() == '[["📎 b.txt",true],["📎 a.txt",true]]', f"both ticked, in the draft: {boxes()}")
+    check(not b.errors, f"no script errors: {b.errors}")
+    b.close()
 
 
 def search_delay(s, inbox):
