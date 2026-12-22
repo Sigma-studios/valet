@@ -370,8 +370,27 @@ async fn login(State(app): St, Form(f): Form<LoginForm>) -> Response {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         return back("/login", None, Some("Wrong password."));
     }
-    let cookie = format!("{COOKIE}={}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000", app.config.session());
-    ([(header::SET_COOKIE, cookie)], Redirect::to("/inbox")).into_response()
+    ([(header::SET_COOKIE, session_cookie(&app))], Redirect::to("/inbox")).into_response()
+}
+
+fn session_cookie(app: &App) -> String {
+    format!("{COOKIE}={}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000", app.config.session())
+}
+
+/// The login lasts a year from the last page opened, not from the day one
+/// logged in: it would end one morning, and the phone's alarms with it.
+pub async fn stay_logged_in(State(app): St, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let logged_in = authed(&app, req.headers());
+    let mut r = next.run(req).await;
+    let page = r.headers().get(header::CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"text/html"));
+    if logged_in
+        && page
+        && !r.headers().contains_key(header::SET_COOKIE)
+        && let Ok(v) = session_cookie(&app).parse()
+    {
+        r.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    r
 }
 
 async fn logout() -> Response {

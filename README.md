@@ -223,6 +223,12 @@ shape and zooming (it always fills the screen, whatever the phone); how much
 it is darkened; the Stop and Snooze buttons' colours; and how long Snooze
 waits, its ▾ listing the other lengths (1, 2, 3, 5, 10, 20, 30, 45 minutes,
 1 hour). The phone keeps a copy of the background, so alarms show it offline.
+Alarms due at the same minute each ring, one after the other on the screen. After
+a restart they ring before the phone is unlocked too, snoozed ones included; those
+whose time passed while it was off ring at once if the event is still to come (or
+the alarm was due less than ten minutes before), and the others are told in a
+notification. Logged out of valet, nothing can ring: the phone says so. (A login
+lasts a year from the last page opened.)
 And **notifications of new mail**, as above: its
 window can't receive Web Push, so it is told on that connection (or asks every
 quarter of an hour), which needs no Google account or Firebase. A message read, filed or

@@ -45,17 +45,22 @@
         <activity
             android:name=".RingActivity"
             android:exported="false"
+            android:directBootAware="true"
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:theme="@style/Theme.Valet.Ring" />
 
-        <receiver android:name=".AlarmReceiver" android:exported="false" />
+        <!-- Alarms ring after a restart too, before the phone is first
+             unlocked ("direct boot"): what they need is kept where it can be
+             read then (see Alarms.kept). -->
+        <receiver android:name=".AlarmReceiver" android:exported="false" android:directBootAware="true" />
 
         <service
             android:name=".RingService"
             android:exported="false"
+            android:directBootAware="true"
             android:foregroundServiceType="systemExempted" />
 
         <service
@@ -69,8 +74,9 @@
 
         <receiver android:name=".MailReceiver" android:exported="false" />
 
-        <receiver android:name=".RefreshReceiver" android:exported="true">
+        <receiver android:name=".RefreshReceiver" android:exported="true" android:directBootAware="true">
             <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />

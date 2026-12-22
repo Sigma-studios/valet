@@ -200,6 +200,7 @@ pub fn router(app: Arc<App>) -> axum::Router {
     web::routes()
         .fallback(any(fallback))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), web::stay_logged_in))
         .with_state(app)
 }
 

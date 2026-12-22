@@ -13,11 +13,14 @@ import android.media.RingtoneManager;
 import android.os.Bundle;
 import android.text.format.DateFormat;
 
+import org.json.JSONObject;
+
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -45,8 +48,9 @@ public class AlarmReceiver extends BroadcastReceiver {
         String action = intent.getAction() == null ? "" : intent.getAction();
         switch (action) {
             case RING:
+                Alarms.rang(c, id);
                 if (about.getBoolean("notify")) {
-                    remind(c, nm, about, at);
+                    remind(c, about, at);
                     break;
                 }
                 // Nobody there: it stops by itself after ten minutes (the service sees to it too).
@@ -55,21 +59,28 @@ public class AlarmReceiver extends BroadcastReceiver {
                 if (!RingService.ring(c, alarm)) ringByNotification(c, id, about, at);
                 break;
             case STOP:
+                Alarms.rang(c, id);
+                unstop(c, id, about, at);
                 nm.cancel(id);
                 RingService.stop(c, id);
                 break;
             case SNOOZE:
+                unstop(c, id, about, at);
                 nm.cancel(id);
                 RingService.stop(c, id);
                 // The length picked from the alarm screen's list, else the one set for Snooze.
                 int minutes = intent.getIntExtra("minutes", 0);
                 if (minutes <= 0) minutes = Look.of(c).snoozeMinutes;
-                long again = System.currentTimeMillis() + minutes * MINUTE;
-                Alarms.set(c, again, Alarms.ring(c, 10_000 + id % 10_000, about, again));
+                Alarms.snooze(c, id, about, System.currentTimeMillis() + minutes * MINUTE);
                 break;
             default:
                 break;
         }
+    }
+
+    /** It no longer rings: nor will it have to stop by itself (snoozed, it would stop the next ring). */
+    private static void unstop(Context c, int id, Bundle about, long at) {
+        c.getSystemService(AlarmManager.class).cancel(action(c, STOP, id, about, at));
     }
 
     /** The event an alarm is for, from its intent: title, start (ms, 0 if unknown) or day (all day). */
@@ -129,10 +140,8 @@ public class AlarmReceiver extends BroadcastReceiver {
     }
 
     /** A reminder: shown like a message, no sound beyond the channel's own; a tap opens the calendar. */
-    private static void remind(Context c, NotificationManager nm, Bundle about, long at) {
-        NotificationChannel ch = new NotificationChannel(REMINDERS, "Reminders", NotificationManager.IMPORTANCE_DEFAULT);
-        ch.setDescription("Alerts of the patterns set to notify, like birthdays");
-        nm.createNotificationChannel(ch);
+    static void remind(Context c, Bundle about, long at) {
+        reminders(c);
         String when = when(about, System.currentTimeMillis());
         String text = about.getString("day") != null ? when : when.isEmpty() ? clock(c, about, at) : clock(c, about, at) + " · " + when;
         String tag = title(about) + "@" + at;
@@ -146,6 +155,64 @@ public class AlarmReceiver extends BroadcastReceiver {
             .setAutoCancel(true)
             .setContentIntent(PendingIntent.getActivity(c, tag.hashCode(), open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
         Shade.post(c, REMINDERS, "reminders", "Reminders", R.drawable.ic_notify, "/calendar", tag, n);
+    }
+
+    private static void reminders(Context c) {
+        NotificationChannel ch = new NotificationChannel(REMINDERS, "Reminders", NotificationManager.IMPORTANCE_DEFAULT);
+        ch.setDescription("Alerts of the patterns set to notify, like birthdays; alarms missed while the phone was off");
+        c.getSystemService(NotificationManager.class).createNotificationChannel(ch);
+    }
+
+    /** The alarms (as valet lists them) whose time passed while the phone was off, too long ago to ring now. */
+    static void missed(Context c, List<JSONObject> alarms) {
+        LocalDate today = LocalDate.now();
+        Notification.InboxStyle lines = new Notification.InboxStyle();
+        String first = null;
+        for (JSONObject a : alarms) {
+            Object start = a.opt("start");
+            String when;
+            if (start instanceof String) {
+                when = day(LocalDate.parse((String) start), today);
+            } else {
+                long t = (start instanceof Number ? ((Number) start).longValue() : a.optLong("at")) * 1000;
+                LocalDate d = Instant.ofEpochMilli(t).atZone(ZoneId.systemDefault()).toLocalDate();
+                when = (d.equals(today) ? "" : day(d, today) + " ") + DateFormat.getTimeFormat(c).format(new Date(t));
+            }
+            String title = a.optString("title");
+            String line = when + " · " + (title.isEmpty() ? "Alarm" : title);
+            if (first == null) first = line;
+            lines.addLine(line);
+        }
+        int n = alarms.size();
+        say(c, "missed", n == 1 ? "An alarm was missed while the phone was off" : n + " alarms were missed while the phone was off",
+            n == 1 ? first : first + "…", lines, "/calendar");
+    }
+
+    /** Nothing will ring until one logs in again. */
+    static void loggedOut(Context c) {
+        String text = "You're logged out of valet. Log in for your events to ring again.";
+        say(c, "logged-out", "Alarms are off", text, new Notification.BigTextStyle().bigText(text), "/calendar");
+    }
+
+    static void loggedIn(Context c) {
+        c.getSystemService(NotificationManager.class).cancel("logged-out", 0);
+    }
+
+    /** About the alarms themselves; a tap opens `page`. */
+    private static void say(Context c, String tag, String title, String text, Notification.Style style, String page) {
+        reminders(c);
+        Intent open = new Intent(c, MainActivity.class).putExtra("page", page).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        c.getSystemService(NotificationManager.class).notify(tag, 0, new Notification.Builder(c, REMINDERS)
+            .setSmallIcon(R.drawable.ic_alarm)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(style)
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            // A group of its own: never bundled, and silenced, by Android.
+            .setGroup("alarms-" + tag)
+            .setContentIntent(PendingIntent.getActivity(c, tag.hashCode(), open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
+            .build());
     }
 
     /**

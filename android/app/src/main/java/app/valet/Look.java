@@ -32,7 +32,7 @@ final class Look {
 
     static Look of(Context c) {
         Look l = new Look();
-        SharedPreferences p = MainActivity.prefs(c);
+        SharedPreferences p = Alarms.kept(c);
         try {
             JSONObject o = new JSONObject(p.getString("look", "{}"));
             l.stop = color(o.optString("stop"), l.stop);

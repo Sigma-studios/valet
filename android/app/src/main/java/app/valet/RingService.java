@@ -22,13 +22,18 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
+import android.os.UserManager;
 import android.os.VibrationAttributes;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import android.provider.Settings;
 import android.util.Log;
 
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * An alarm ringing, as a clock app rings: this service plays the alarm sound
@@ -55,6 +60,7 @@ public class RingService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     /** The alarms ringing, by id, oldest first; the notification in front is the newest's. */
     private final LinkedHashMap<Integer, Intent> ringing = new LinkedHashMap<>();
+    private final Map<Integer, Object> tokens = new HashMap<>();
     private int front = -1;
     private MediaPlayer player;
     private Ringtone tone;
@@ -125,13 +131,16 @@ public class RingService extends Service {
         }
         front = id;
         sound();
-        handler.postDelayed(() -> end(id), LONGEST);
+        handler.removeCallbacksAndMessages(id(id));
+        handler.postAtTime(() -> end(id), id(id), SystemClock.uptimeMillis() + LONGEST);
         screen(alarm);
     }
 
     /** One alarm stops; the sound stops with the last. */
     private void end(int id) {
         ringing.remove(id);
+        handler.removeCallbacksAndMessages(id(id));
+        tokens.remove(id);
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.cancel(id);
         if (ringing.isEmpty()) {
@@ -146,7 +155,14 @@ public class RingService extends Service {
             Notification n = notification(ringing.get(front));
             if (Build.VERSION.SDK_INT >= 34) startForeground(front, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED);
             else startForeground(front, n);
+            // Two at once: the other's turn on the alarm screen.
+            screen(ringing.get(front));
         }
+    }
+
+    /** What tells alarm `id`'s end from the others' in the handler (which compares by reference). */
+    private Object id(int id) {
+        return tokens.computeIfAbsent(id, k -> new Object());
     }
 
     /**
@@ -220,7 +236,9 @@ public class RingService extends Service {
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT).setAudioAttributes(ALARM).build();
         audio.requestAudioFocus(focus);
 
-        Uri uri = alarmSound();
+        // One the phone's own files hold can't be read before it is first
+        // unlocked: Android keeps a copy, played as the default.
+        Uri uri = getSystemService(UserManager.class).isUserUnlocked() ? alarmSound() : Settings.System.DEFAULT_ALARM_ALERT_URI;
         try {
             MediaPlayer mp = new MediaPlayer();
             mp.setAudioAttributes(ALARM);
