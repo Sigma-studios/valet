@@ -2,14 +2,17 @@
 //! the Mail page), logging in to their IMAP and SMTP servers, and OAuth for
 //! Microsoft 365.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine;
 use lettre::AsyncTransport;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -110,6 +113,13 @@ impl Account {
 
     pub fn sends_as(&self, address: &str) -> bool {
         self.address.eq_ignore_ascii_case(address) || self.aliases.iter().any(|a| a.eq_ignore_ascii_case(address))
+    }
+
+    /// Whether the provider puts mail sent through it in Sent by itself (then
+    /// valet doesn't, or it would be there twice).
+    pub fn saves_sent(&self) -> bool {
+        let smtp = self.smtp.to_ascii_lowercase();
+        smtp.contains("gmail.com") || smtp.contains("office365.com") || smtp.contains("outlook.com")
     }
 
     /// What makes an account unusable, said for the person typing it in.
@@ -238,6 +248,62 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::
 
 pub type Imap = async_imap::Session<Box<dyn Io>>;
 
+/// How long a provider may say nothing while valet waits on it: longer than
+/// valet stays in IDLE, where silence is usual.
+const SILENCE: Duration = Duration::from_secs(10 * 60);
+/// How long connecting and logging in may take, in all.
+const LOGIN: Duration = Duration::from_secs(120);
+
+/// A connection that fails once nothing has come or gone for `limit` while
+/// it was waited on: one that died without a word would be waited on for good.
+#[derive(Debug)]
+pub struct Watched<S> {
+    inner: S,
+    limit: Duration,
+    until: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> Watched<S> {
+    pub fn new(inner: S, limit: Duration) -> Watched<S> {
+        Watched { inner, limit, until: None }
+    }
+
+    fn watch<T>(&mut self, cx: &mut Context<'_>, polled: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+        if polled.is_ready() {
+            self.until = None;
+            return polled;
+        }
+        let limit = self.limit;
+        let until = self.until.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        std::task::ready!(until.as_mut().poll(cx));
+        self.until = None;
+        Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the provider stopped answering")))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.watch(cx, polled)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.watch(cx, polled)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let polled = Pin::new(&mut self.inner).poll_flush(cx);
+        self.watch(cx, polled)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 struct XOAuth2(String);
 
 impl async_imap::Authenticator for XOAuth2 {
@@ -253,14 +319,21 @@ pub fn xoauth2(user: &str, token: &str) -> String {
 }
 
 pub async fn imap(acc: &Account, mail: &MailStore) -> Result<Imap> {
+    tokio::time::timeout(LOGIN, log_in(acc, mail)).await.map_err(|_| anyhow!("{} didn't answer", acc.imap))?
+}
+
+async fn log_in(acc: &Account, mail: &MailStore) -> Result<Imap> {
     let (host, port) = host_port(&acc.imap, 993);
     let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((host.as_str(), port))).await??;
+    // Commands are written in pieces: each would wait for the one before to be acknowledged.
+    tcp.set_nodelay(true)?;
     let stream: Box<dyn Io> = if acc.tls {
         let server = rustls::pki_types::ServerName::try_from(host.clone())?;
         Box::new(tls().connect(server, tcp).await?)
     } else {
         Box::new(tcp)
     };
+    let stream: Box<dyn Io> = Box::new(Watched::new(stream, SILENCE));
     let mut client = async_imap::Client::new(stream);
     client.read_response().await?.ok_or_else(|| anyhow!("{host} closed before greeting"))?;
     let session = match &acc.oauth {
@@ -362,7 +435,7 @@ async fn token_request(acc: &Account, mail: &MailStore, form: &[(&str, &str)], o
     if let Some(secret) = &o.client_secret {
         form.push(("client_secret", secret));
     }
-    let resp = reqwest::Client::new().post(endpoint(o, "token")).form(&form).send().await?;
+    let resp = reqwest::Client::new().post(endpoint(o, "token")).timeout(Duration::from_secs(30)).form(&form).send().await?;
     if !resp.status().is_success() {
         let body = resp.text().await.unwrap_or_default();
         bail!("token request refused: {}", body.chars().take(400).collect::<String>());

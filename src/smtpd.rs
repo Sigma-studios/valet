@@ -150,7 +150,7 @@ async fn session(app: Arc<App>, stream: TcpStream) -> Result<()> {
                     continue;
                 }
                 reply!("354 Go ahead, end with <CRLF>.<CRLF>");
-                let mut data = Vec::new();
+                let (mut data, mut whole) = (Vec::new(), true);
                 loop {
                     let mut l = Vec::new();
                     let n = tokio::time::timeout(Duration::from_secs(300), r.read_until(b'\n', &mut l)).await??;
@@ -161,9 +161,17 @@ async fn session(app: Arc<App>, stream: TcpStream) -> Result<()> {
                         break;
                     }
                     let l = if l.starts_with(b"..") { &l[1..] } else { &l[..] };
-                    if data.len() + l.len() <= MAX_SIZE {
+                    whole &= data.len() + l.len() <= MAX_SIZE;
+                    if whole {
                         data.extend_from_slice(l);
                     }
+                }
+                // Refused, not sent cut short.
+                if !whole {
+                    from = None;
+                    rcpts.clear();
+                    reply!("552 5.3.4 Too big: {} MB at most", MAX_SIZE / 1024 / 1024);
+                    continue;
                 }
                 let envelope_from = from.take().unwrap_or_default();
                 let to = std::mem::take(&mut rcpts);

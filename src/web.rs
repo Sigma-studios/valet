@@ -1219,7 +1219,10 @@ fn account_status_inner(app: &App, a: &crate::accounts::Account, boxes: &[crate:
             @if let Some(d) = &a.mail_since { ", since " (d) }
             @if let Some(d) = &a.attachments_since { ", attachments since " (d) }
             @if ops > 0 { " · " (ops) " changes waiting to reach the provider" } }
-        @if let Some(e) = op_error { p.small.err { "Last refused change: " (e) } }
+        @if let Some(e) = op_error { p.small.err { "Refused by the provider, tried again later: " (e) } }
+        @for r in app.mail.refused(&a.id) {
+            p.small.err { (r.what) " was refused for a day, so it was undone: " (r.error) span.muted { " · " (at(r.at)) } }
+        }
     }
 }
 

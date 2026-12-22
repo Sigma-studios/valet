@@ -14,6 +14,7 @@ mod mailstore;
 mod mime;
 mod mutf7;
 mod notify;
+mod reading;
 mod smtpd;
 mod spell;
 mod store;
@@ -268,6 +269,7 @@ async fn main() -> Result<()> {
         compacting.mail.compact();
         compacting.mail.measure();
         compacting.mail.index_search();
+        compacting.mail.index_every_piece();
         contacts::update(&compacting);
     });
     tracing::info!("{} mail accounts", app.accounts().len());

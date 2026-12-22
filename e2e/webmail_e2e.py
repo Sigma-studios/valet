@@ -3,14 +3,18 @@ given and Chrome there, the list's Filter menu in a headless Chrome.
 
   webmail_e2e.py [<dir>]"""
 
+import base64
 import email.utils
 import html
 import imaplib
 import os
 import re
+import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import requests
 
@@ -29,6 +33,7 @@ def main():
     wait(lambda: status(m, "Spam") == 2 and status(m, "INBOX") == 4, "both accounts synced into the tree")
     s = web()
     inbox, spam = node_id(s, "INBOX"), node_id(s, "Spam")
+    stays_logged_in(s)
 
     side = s.get(f"{WEB}/box/{inbox}").text
     check('<details class="accounts" id="accounts">' in side, "Accounts is closed by default")
@@ -333,6 +338,7 @@ def main():
     search_delay(s, inbox)
     mail_rules(s, inbox)
     unticked_attachments(s, sys.argv[1] if len(sys.argv) > 1 else None)
+    writing(s, sys.argv[1] if len(sys.argv) > 1 else None)
     if len(sys.argv) > 1 and os.access(__import__("cdp").CHROME, os.X_OK):
         scrolling(s, sys.argv[1])
         phone_reading(s, sys.argv[1])
@@ -462,7 +468,10 @@ def storage(s):
     test = page[page.index("Test <span"):]
     check(all(k in test for k in ("Text and formatting", "Attachments", "Spam and Trash")) and re.search(r"\d+ messages, \d+ attachments", test),
           "each account by kind, with its counts")
-    check(re.search(r'<span style="flex:\d+ 1 0; background:var\(--s2\)" title="Attachments: ', test), "its attachments are a segment, told on hover")
+    # Worked out once a minute at most: the attachment fetched again just before may not be in it yet.
+    segment = r'<span style="flex:\d+ 1 0; background:var\(--s2\)" title="Attachments: '
+    account = lambda: (lambda p: p[p.index("Test <span"):])(s.get(f"{WEB}/storage").text)
+    wait(lambda: re.search(segment, account()), "its attachments are a segment, told on hover", 70)
 
     r = s.post(f"{WEB}/storage", data={"gb": "lots", "account": "test"})
     check(flash(r)[1] == "lots isn't a size in GB.", "a size that isn't one is refused")
@@ -588,21 +597,23 @@ def invitation_filters(out):
             b.settle(0.2)
         check(b.js(expr), what)
 
-    cards = "JSON.stringify([...document.querySelectorAll('.card b:first-child')].map(e => e.textContent).sort())"
+    # Each card's title (a repeating one also says when, in bold).
+    cards = "JSON.stringify([...document.querySelectorAll('.card')].map(c => c.querySelector('b:first-child')?.textContent).filter(Boolean).sort())"
+    every = '["Planning","Planning","Retro","Sprint","Sprint","Standup","Weekly"]'
     check(b.js(cards) == "[]" and b.js("document.querySelector('details.filter > summary .count')?.textContent") == "2", "both answered: none shown, two filters on")
     check(b.js("[...document.querySelectorAll('.filters-on a.chip')].map(a => a.firstChild.textContent).join()") == "Not answered,Upcoming", "said on chips")
     b.js("document.querySelector('details.filter > summary').click()")
     check(b.js("document.querySelector('.filter .panel').checkVisibility() && getComputedStyle(document.querySelector('.filter .panel')).position === 'absolute'"), "Filter opens its menu, styled as the mail's")
     b.js("window.samePage = true")
     b.js("document.querySelector('input[name=status][value=all]').click()")
-    # Planning twice: it and its update, ignored with it (each version is a card).
-    until(f"location.search === '?status=all' && {cards} === '[\"Planning\",\"Planning\",\"Retro\",\"Standup\"]'", "All applies at once")
+    # Planning and Sprint twice: each and its update (each version is a card).
+    until(f"location.search === '?status=all' && {cards} === '{every}'", "All applies at once")
     check(b.js("window.samePage && document.querySelector('details.filter').open"), "in place, the menu still open")
     b.js("{ const i = document.querySelector('input[name=q]'); i.focus(); i.value = 'retro'; i.dispatchEvent(new Event('input', { bubbles: true })) }")
     until(f"location.search === '?q=retro&status=all' && {cards} === '[\"Retro\"]' && !document.querySelector('[data-swap=clear-search]').hidden",
           "the search applies as it's typed, no other filter changed")
     b.js("{ const i = document.querySelector('input[name=q]'); i.value = ''; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })) }")
-    until(f"location.search === '?status=all' && {cards} === '[\"Planning\",\"Planning\",\"Retro\",\"Standup\"]'", "emptied, with Enter: at once")
+    until(f"location.search === '?status=all' && {cards} === '{every}'", "emptied, with Enter: at once")
     check(b.js("window.samePage === true"), "still in place")
     check(b.js("document.querySelector('form[action^=\"/invites/\"] input[name=back]').value") == "/invitations?status=all", "an answer comes back here")
     b.js("{ const i = document.getElementById('filter-from'); i.focus(); i.value = 'nobody'; i.dispatchEvent(new Event('input', { bubbles: true })) }")
@@ -872,7 +883,10 @@ def unticked_attachments(s, out):
     page = s.post(f"{WEB}/compose", files=form(**{**base, "to": ""}, draft_id=d3, carry=d3, carried=0, keep=0, aside=aside)).text
     check("Not sent" in page and re.search(rf'name="aside" value="{aside}"><input type="checkbox" name="take" value="{aside}" title=', page)
           and re.search(r'name="keep" value="0" checked', page), "not sent: the page shows b.txt ticked, a.txt not")
-    j = s.post(f"{WEB}/compose/draft", files=form(**base, draft_id=d3, carry=d3, carried=0, keep=0, aside=aside, take=aside)).json()
+    r = s.post(f"{WEB}/compose/draft", files=form(**base, draft_id=d3, carry=d3, carried=0, keep=0, aside=aside))
+    check(r.status_code == 422 and "out of date" in r.json()["error"], f"the page before, gone back to, doesn't lose b.txt in silence: {r.text}")
+    d4 = re.search(r'name="draft_id" value="(\d+)"', page)[1]
+    j = s.post(f"{WEB}/compose/draft", files=form(**base, draft_id=d4, carry=d4, carried=0, keep=0, aside=aside, take=aside)).json()
     check(j["attachments"] == [[0, "b.txt"], [1, "a.txt"]] and j["aside"] == [], f"ticked again, a.txt is back in the draft: {j}")
     def drafts():
         g = gm_imap("org")
@@ -908,6 +922,130 @@ def unticked_attachments(s, out):
     check(boxes() == '[["📎 b.txt",true],["📎 a.txt",true]]', f"both ticked, in the draft: {boxes()}")
     check(not b.errors, f"no script errors: {b.errors}")
     b.close()
+
+
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+
+def writing(s, out):
+    """What is written isn't lost: a message goes once and whole, or says it
+    didn't and stays in Drafts with its files."""
+    form = lambda **f: [(k, (None, str(v))) for k, v in f.items()]
+    base = lambda **f: form(**{"from": "test@local.test", "to": "org@local.test", "html": "<p>hi</p>", **f})
+    drafts = lambda: rows(s, node_id(s, "Drafts"))
+    def got(name):
+        g = gm_imap("org")
+        try:
+            g.select("INBOX", readonly=True)
+            return len(g.search(None, "SUBJECT", f'"{name}"')[1][0].split())
+        finally:
+            g.logout()
+
+    # Half-typed or refused, it's kept as it was.
+    j = s.post(f"{WEB}/compose/draft", files=base(subject="wr-typed", to="Zoé, jean")).json()
+    page = s.get(f"{WEB}/compose", params={"draft": j["draft"]}).text
+    check('name="to" value="Zoé, jean"' in page, f"a draft keeps an address half typed: {j}")
+    page = s.post(f"{WEB}/compose", files=base(subject="wr-typed", to="jean", draft_id=j["draft"], carry=j["draft"]) + [("files", ("a.csv", b"caf\xe9;1\r\n", "text/csv"))]).text
+    kept = (re.search(r'name="draft_id" value="(\d+)"', page) or [0, ""])[1]
+    check("“jean” isn&#39;t an email address" in page or "“jean” isn't an email address" in page, "an address that isn't one is named")
+    check("kept in Drafts" in page and " 📎 a.csv" in page and "wr-typed" in drafts(), "not sent: the page still has the file, saved in the draft")
+    check(s.get(f"{WEB}/msg/{kept}/att/0").content == b"caf\xe9;1\r\n", "a file that isn't UTF-8 keeps its bytes")
+    r = s.post(f"{WEB}/compose", files=base(subject="wr-typed", to='"Org, the [one]" <org@local.test>', draft_id=kept, carry=kept, carried=0, keep=0))
+    check(flash(r)[0] and flash(r)[0].startswith("Sent from"), f"put right, it goes: {flash(r)}")
+    wait(lambda: got("wr-typed") == 1, "it arrives, once")
+    check("wr-typed" not in drafts(), "and leaves Drafts")
+    page = s.get(f"{WEB}/compose", params={"draft": kept}).text
+    check("This draft isn't there any more" in page or "This draft isn&#39;t there any more" in page, "a draft gone is said to be, not shown empty")
+
+    # Pressed twice; the page left at once.
+    twice = base(subject="wr-twice", token="tok-1")
+    with ThreadPoolExecutor(2) as pool:
+        both = list(pool.map(lambda _: requests.post(f"{WEB}/compose", files=twice, cookies=s.cookies), range(2)))
+    check(all((flash(r)[0] or "").startswith("Sent from") for r in both), f"Send pressed twice says Sent twice: {[flash(r) for r in both]}")
+    body = requests.Request("POST", f"{WEB}/compose", files=base(subject="wr-left", token="tok-2"), cookies=s.cookies).prepare()
+    host, port = urlsplit(WEB).hostname, urlsplit(WEB).port
+    def raw(data, close_after=0.0):
+        with socket.create_connection((host, port)) as c:
+            c.sendall(b"POST /compose HTTP/1.1\r\nHost: x\r\n" + b"".join(f"{k}: {v}\r\n".encode() for k, v in body.headers.items()) + b"\r\n" + data)
+            time.sleep(close_after)
+    raw(body.body, 0.03)
+    wait(lambda: got("wr-left") == 1, "the page left just after Send: it still goes")
+    check(got("wr-twice") == 1, "pressed twice, it went once")
+    # Cut off on the way.
+    body = requests.Request("POST", f"{WEB}/compose", files=base(subject="wr-cut") + [("files", ("b.bin", b"B" * 200_000, "application/octet-stream"))], cookies=s.cookies).prepare()
+    raw(body.body[:100_000])
+    big = s.post(f"{WEB}/compose", files=base(subject="wr-cut") + [("files", ("b.bin", b"B" * (65 << 20), "application/octet-stream"))])
+    check(big.status_code == 400 and "too big" in big.text, f"over 64 MB: said, {big.status_code}")
+
+    # An image pasted in the text.
+    img = f'<p>see <img src="data:image/png;base64,{PNG}"> here</p>'
+    j = s.post(f"{WEB}/compose/draft", files=base(subject="wr-image", html=img)).json()
+    check(j["attachments"] == [], f"an image in the text isn't listed as attached: {j}")
+    check(f"data:image/png;base64,{PNG}" in s.get(f"{WEB}/compose", params={"draft": j["draft"]}).text, "the draft opened again still shows it")
+    s.post(f"{WEB}/compose", files=base(subject="wr-image", html=img, draft_id=j["draft"], carry=j["draft"]))
+    wait(lambda: got("wr-image") == 1, "sent")
+    time.sleep(1)
+    check(got("wr-cut") == 0, "what was cut off or too big didn't go, not even in part")
+    inbox = node_id(s, "INBOX")
+    s.post(f"{WEB}/mail/refresh")
+    m = rows(s, inbox)["wr-image"]
+    shown = re.search(r'src="(/msg/\d+/cid/[^"]+)"', s.get(f"{WEB}/msg/{m}/html").text)
+    check(shown and s.get(f"{WEB}{shown[1]}").content == base64.b64decode(PNG), "it arrives in its place in the text")
+    fwd = s.get(f"{WEB}/compose", params={"forward": m}).text
+    check(f"data:image/png;base64,{PNG}" in fwd and 'name="carried"' not in fwd, "forwarded, it stays there")
+    # Answering a message of mine goes on with who it was for.
+    j = s.post(f"{WEB}/compose/draft", files=form(**{"from": "test@local.test", "to": "Zoé <zoe@acme.test>", "cc": "bob@acme.test, org@local.test", "subject": "wr-mine", "html": "<p>hi</p>"})).json()
+    reply = s.get(f"{WEB}/compose", params={"all": j["draft"]}).text
+    check('name="cc" value="bob@acme.test"' in reply and 'name="to" value="Zoé &lt;zoe@acme.test&gt;"' in reply and '<option value="test@local.test" selected' in reply, "a reply to what I sent goes to whom I wrote")
+
+    from cdp import CHROME, Browser
+    if not out or not os.access(CHROME, os.X_OK):
+        return
+    b = Browser(os.path.join(out, "chrome-writing"), port=9339)
+    b.go(f"{WEB}/login")
+    b.js(f"document.querySelector('input[name=password]').value = {os.environ['VALET_PASSWORD']!r}; document.querySelector('form').submit()")
+    b.settle(1.5)
+
+    def until(expr, what):
+        end = time.time() + 12
+        while time.time() < end and not b.js(expr):
+            b.settle(0.1)
+        check(b.js(expr), what)
+
+    b.go(f"{WEB}/compose", 1.5)
+    b.js("window.f = document.querySelector('form.write'); f.elements.to.value = 'org@local.test'; f.elements.subject.value = 'wr-page';"
+         "f.querySelector('.editor').innerHTML = '<div>typed</div>';"
+         "window.pick = (...names) => { const d = new DataTransfer(); for (const x of f.elements.files.files) d.items.add(x); names.forEach(n => d.items.add(new File([n], n))); f.elements.files.files = d.files; f.dispatchEvent(new Event('change')) };"
+         "pick('one.txt'); document.querySelector('[data-save]').click(); pick('two.txt')")
+    until("document.querySelector('.carried').textContent.includes('one.txt')", "a file picked is saved in the draft")
+    check(b.js("[...f.elements.files.files].map(x => x.name)") == ["two.txt"], "one picked while it was saving stays picked")
+    check(b.js("location.search") == f"?draft={b.js('f.elements.draft_id.value')}", "the address is the draft's")
+    until("document.querySelector('.carried').textContent.includes('two.txt')", "and is saved next")
+    b.go(b.js("location.href"), 1.5)
+    check(b.js("document.querySelector('.editor').textContent.trim() === 'typed' && document.querySelectorAll('.carried label').length === 2"), "reloaded, the page has the text and both files")
+    b.js("{ const s = document.querySelector('button[name=send]'); s.click(); s.click() }")
+    until("location.pathname.startsWith('/box/') || location.pathname.startsWith('/inbox')", "Send, pressed twice")
+    wait(lambda: got("wr-page") == 1, "it goes, once")
+    check("wr-page" not in drafts(), "no draft is left")
+    # Left without saving, by going elsewhere in valet.
+    b.go(f"{WEB}/compose", 1.5)
+    b.js("{ const f = document.querySelector('form.write'); f.elements.subject.value = 'wr-leave'; f.dispatchEvent(new Event('input')); location.href = '/settings' }")
+    wait(lambda: "wr-leave" in drafts(), "leaving the page keeps what was written")
+    time.sleep(1)
+    check(s.get(f"{WEB}/box/{node_id(s, 'Drafts')}").text.count("wr-leave") == 1 or list(drafts()).count("wr-leave") == 1, "once")
+    check(not b.errors, f"no script errors: {b.errors}")
+    b.close()
+
+
+def stays_logged_in(s):
+    """The login lasts a year from the last page opened."""
+    renewed = lambda r: "Max-Age=31536000" in r.headers.get("set-cookie", "")
+    get = lambda path, **k: requests.get(f"{WEB}{path}", allow_redirects=False, **k)
+    check(renewed(get("/settings", cookies=s.cookies)) and not renewed(get("/calendar/alarms.json", cookies=s.cookies)), "a page opened renews the login")
+    wrong = {"valet_session": "wrong"}
+    check("set-cookie" not in get("/login", cookies=wrong).headers and get("/settings", cookies=wrong).status_code == 303, "a wrong one isn't")
+    r = requests.post(f"{WEB}/logout", cookies=s.cookies, allow_redirects=False)
+    check("Max-Age=0" in r.headers["set-cookie"] and not renewed(r), "logging out ends it")
 
 
 def search_delay(s, inbox):

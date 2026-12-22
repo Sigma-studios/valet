@@ -37,6 +37,10 @@ uuid = { version = "1.28.0", features = ["v4"] }
 webpki-roots = "1.0.10"
 zstd = "0.13"
 
+[dev-dependencies]
+# time that tests can move
+tokio = { version = "1.54.1", features = ["test-util"] }
+
 # The spelling checker is unusably slow unoptimised (it loads ~120 MB of
 # rules and runs thousands of them per sentence): optimise it in debug too.
 [profile.dev.package.nlprule]

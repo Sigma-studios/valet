@@ -131,7 +131,7 @@ fn about(app: &App, id: i64) -> Option<About> {
         Some(row) => format!("/inbox?open={row}"),
         None => format!("/msg/{id}"),
     };
-    Some(About { id, from: cut(&from, 80), subject: cut(subject, 200), snippet: p.body_text(0).map(|t| snippet(&t)).unwrap_or_default(), account, url })
+    Some(About { id, from: cut(&from, 80), subject: cut(subject, 200), snippet: snippet(&crate::reading::text(&p)), account, url })
 }
 
 /// The first words of a message, quotes left out, on one line.

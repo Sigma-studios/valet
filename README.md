@@ -19,8 +19,10 @@ the native apps of every device.
   with one tree of folders you shape yourself (see [Folders](#folders)).
   What you do in your mail app (read, flag, move, delete, file)
   reaches the provider; what happens at the provider reaches your apps, at
-  once for inboxes (IDLE). Mail you send goes out through the account it is
-  from, chosen by its From address.
+  once for inboxes (IDLE). A change the provider refuses is tried again for
+  about a day, then undone here too, and the *Mail* page says so; whenever valet
+  logs in again, it also fetches what it should have and doesn't. Mail you send
+  goes out through the account it is from, chosen by its From address.
 - **Invitations** arriving in an inbox land in the calendar (an "Invitations"
   calendar until answered), and can be answered from valet's Invitations page,
   which names the events each one would overlap: the organizer gets the reply
@@ -48,7 +50,10 @@ the native apps of every device.
   (German too, if asked), each paragraph in its own language (see
   [Spelling and grammar](#spelling-and-grammar)). What you write is saved
   as a draft in the account's Drafts folder every few seconds, so it carries on
-  from another device or app. Folders can be created, renamed and deleted, here
+  from another device or app, and once more when you press Send: a message that
+  can't go stays in Drafts with its attachments, and one that goes does so once,
+  even if you leave the page. Images can be pasted into the text (up to 60 MB in
+  all with the attachments). Folders can be created, renamed and deleted, here
   or from a mail app, and the provider follows. It works on the same copy as the mail
   apps, so read, flagged, moved and deleted messages match everywhere. HTML
   mail is shown in a frame where nothing runs, and remote images (which tell

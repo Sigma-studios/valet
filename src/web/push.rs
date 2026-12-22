@@ -302,7 +302,7 @@ pub fn recent_mail(app: &crate::App, limit: usize) -> Vec<Recent> {
             let sender = p.from().and_then(|a| a.first());
             let address = sender.and_then(|a| a.address()).unwrap_or("").trim().to_string();
             let from = sender.and_then(|a| a.name()).map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| address.clone(), str::to_string);
-            let text = p.body_text(0).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            let text = crate::reading::text(&p).split_whitespace().collect::<Vec<_>>().join(" ");
             Some(Recent {
                 id: m.id,
                 account: app.mail.mailbox(m.mailbox).and_then(|b| b.account).and_then(|a| names.get(&a).cloned()).unwrap_or_default(),

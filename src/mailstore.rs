@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, broadcast, watch};
 
 mod aside;
+mod ops;
 mod rules;
 mod tree;
 
@@ -98,11 +99,43 @@ pub struct Msg {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    Flags { remote: String, uid: u32, add: Vec<String>, remove: Vec<String> },
+    /// `placed`: of a message still on its way to `remote` (`uid` is 0 then).
+    Flags {
+        remote: String,
+        uid: u32,
+        add: Vec<String>,
+        remove: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placed: Option<u32>,
+    },
     Expunge { remote: String, uid: u32 },
-    Move { remote: String, uid: u32, to: String },
-    Copy { remote: String, uid: u32, to: String },
-    Append { to: String, blob: String, flags: Vec<String> },
+    /// `placed`: the UID here, in the folder it goes to, of the row waiting
+    /// for the message there. (None: queued before valet noted it.)
+    Move {
+        remote: String,
+        uid: u32,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placed: Option<u32>,
+    },
+    Copy {
+        remote: String,
+        uid: u32,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placed: Option<u32>,
+    },
+    /// `from`: the message of another account (its folder and UID at that
+    /// provider) this one replaces, deleted there once this one is saved.
+    Append {
+        to: String,
+        blob: String,
+        flags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placed: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<(String, String, u32)>,
+    },
 }
 
 pub struct MailStore {
@@ -120,6 +153,8 @@ pub struct MailStore {
     hurry: Mutex<HashMap<String, HashSet<String>>>,
     /// Every message kept is in the search index (see `index_search`).
     searchable: AtomicBool,
+    /// Per account: the change its provider is being asked for (its op's id).
+    running: Mutex<HashMap<String, i64>>,
 }
 
 /// What an account's mail takes here, compressed, by kind.
@@ -206,10 +241,17 @@ CREATE INDEX IF NOT EXISTS messages_remote ON messages (mailbox, remote_uid);
 CREATE INDEX IF NOT EXISTS messages_link ON messages (link);
 CREATE INDEX IF NOT EXISTS messages_message_id ON messages (message_id);
 CREATE TABLE IF NOT EXISTS ops (
-    id INTEGER PRIMARY KEY, account TEXT NOT NULL, op TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, error TEXT);
+    id INTEGER PRIMARY KEY, account TEXT NOT NULL, op TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, error TEXT, due INTEGER);
+-- Changes the provider kept refusing, given up (see `ops`).
+CREATE TABLE IF NOT EXISTS refused (id INTEGER PRIMARY KEY, account TEXT NOT NULL, what TEXT NOT NULL, error TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens (account TEXT PRIMARY KEY, refresh TEXT NOT NULL, access TEXT, expires INTEGER);
 CREATE TABLE IF NOT EXISTS status (account TEXT PRIMARY KEY, ok INTEGER NOT NULL, message TEXT NOT NULL, at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS doomed (mailbox INTEGER NOT NULL, blob TEXT NOT NULL);
+-- Messages deleted or moved on here while on their way to a folder (`uid`
+-- was theirs there, here): deleted at the provider once it shows them there,
+-- or moved on to where the row waits (`onward`, `onward_uid`). Not seen
+-- there a week after (`at`), one that comes is another matter: it is kept.
+CREATE TABLE IF NOT EXISTS doomed (
+    mailbox INTEGER NOT NULL, blob TEXT NOT NULL, message_id TEXT NOT NULL DEFAULT '', uid INTEGER, onward INTEGER, onward_uid INTEGER, at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, position INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tree (
     mailbox INTEGER PRIMARY KEY, parent INTEGER, position INTEGER NOT NULL, label TEXT NOT NULL, special TEXT NOT NULL DEFAULT '');
@@ -269,9 +311,19 @@ fn msg_row(r: &rusqlite::Row) -> rusqlite::Result<Msg> {
     })
 }
 
+fn row(c: &Connection, id: i64) -> rusqlite::Result<Option<Msg>> {
+    c.query_row(&format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"), [id], msg_row).optional()
+}
+
 fn boxes(c: &Connection) -> Vec<Mailbox> {
     let mut st = c.prepare(&format!("{MBOX_SELECT} ORDER BY m.name = 'INBOX' DESC, m.name")).unwrap();
     st.query_map([], mbox_row).unwrap().filter_map(Result::ok).collect()
+}
+
+/// The account and provider mailbox name a local mailbox mirrors.
+fn mailbox_remote(c: &Connection, id: i64) -> Option<(String, String)> {
+    let m = mailbox(c, id)?;
+    Some((m.account?, m.remote?))
 }
 
 fn mailbox(c: &Connection, id: i64) -> Option<Mailbox> {
@@ -328,10 +380,8 @@ pub fn search_text(raw: &[u8]) -> String {
             }
         }
     }
-    if let Some(body) = m.body_text(0) {
-        t.push('\n');
-        t.push_str(&body);
-    }
+    t.push('\n');
+    t.push_str(&crate::reading::text(&m));
     t
 }
 
@@ -446,7 +496,7 @@ impl MailStore {
 
     fn with(conn: Connection) -> Result<MailStore> {
         conn.execute_batch(SCHEMA)?;
-        let store = MailStore { conn: Mutex::new(conn), changed: broadcast::channel(64).0, arrived: broadcast::channel(16).0, wake: Mutex::new(HashMap::new()), passes: Mutex::new(HashMap::new()), passed: watch::channel(()).0, hurry: Mutex::new(HashMap::new()), searchable: AtomicBool::new(false) };
+        let store = MailStore { conn: Mutex::new(conn), changed: broadcast::channel(64).0, arrived: broadcast::channel(16).0, wake: Mutex::new(HashMap::new()), passes: Mutex::new(HashMap::new()), passed: watch::channel(()).0, hurry: Mutex::new(HashMap::new()), searchable: AtomicBool::new(false), running: Mutex::new(HashMap::new()) };
         {
             let c = store.db();
             c.execute(
@@ -456,7 +506,8 @@ impl MailStore {
             tree::migrate(&c)?;
             // Added later: the Message-ID of the mail an invitation came in;
             // what a message's attachments weigh; how far back a folder's
-            // older mail has been fetched.
+            // older mail has been fetched; when a refused change is tried
+            // again; what becomes of a message changed on its way.
             for (table, column, decl) in [
                 ("invites", "message", "TEXT NOT NULL DEFAULT ''"),
                 ("blobs", "atts", "INTEGER"),
@@ -465,6 +516,12 @@ impl MailStore {
                 ("blobs", "text_bytes", "INTEGER"),
                 ("blobs", "len", "INTEGER"),
                 ("mailboxes", "filled_since", "INTEGER"),
+                ("ops", "due", "INTEGER"),
+                ("doomed", "message_id", "TEXT NOT NULL DEFAULT ''"),
+                ("doomed", "uid", "INTEGER"),
+                ("doomed", "onward", "INTEGER"),
+                ("doomed", "onward_uid", "INTEGER"),
+                ("doomed", "at", "INTEGER NOT NULL DEFAULT 0"),
             ] {
                 let has: bool = c.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"), [], |r| r.get(0))?;
                 if !has {
@@ -573,6 +630,7 @@ impl MailStore {
     pub fn forget_sync(&self, id: &str) -> Result<()> {
         let c = self.db();
         c.execute("DELETE FROM ops WHERE account = ?1", [id])?;
+        c.execute("DELETE FROM refused WHERE account = ?1", [id])?;
         c.execute("DELETE FROM status WHERE account = ?1", [id])?;
         Ok(())
     }
@@ -581,7 +639,7 @@ impl MailStore {
     pub fn delete_account(&self, id: &str) -> Result<()> {
         self.prune_mailboxes(id, &[])?;
         let c = self.db();
-        for table in ["accounts WHERE id", "ops WHERE account", "tokens WHERE account", "status WHERE account", "invites WHERE account"] {
+        for table in ["accounts WHERE id", "ops WHERE account", "refused WHERE account", "tokens WHERE account", "status WHERE account", "invites WHERE account"] {
             c.execute(&format!("DELETE FROM {table} = ?1"), [id])?;
         }
         c.execute(
@@ -649,7 +707,7 @@ impl MailStore {
             .map(|m| m.id)
             .collect();
         for id in gone {
-            self.reset_mailbox(id)?;
+            self.empty_mailbox(id, true)?;
             let c = self.db();
             c.execute("DELETE FROM tree_members WHERE member = ?1", [id])?;
             c.execute("DELETE FROM mailboxes WHERE id = ?1", [id])?;
@@ -677,6 +735,9 @@ impl MailStore {
                 let name = if name == old_name || name.starts_with(&child_name) { format!("{new_name}{}", &name[old_name.len()..]) } else { name };
                 tx.execute("UPDATE mailboxes SET remote = ?2, name = ?3 WHERE id = ?1", params![id, remote, name])?;
             }
+            Self::rename_ops(&tx, account, |f| {
+                (f == old_remote || f.starts_with(&child_remote)).then(|| format!("{new_remote}{}", &f[old_remote.len()..]))
+            })?;
             tx.commit()?;
         }
         self.notify();
@@ -690,6 +751,12 @@ impl MailStore {
             .unwrap_or((None, 0))
     }
 
+    /// The UIDVALIDITY of a provider's folder when it was last synced.
+    pub fn remote_validity(&self, account: &str, remote: &str) -> Option<u32> {
+        let c = self.db();
+        c.query_row("SELECT remote_validity FROM mailboxes WHERE account = ?1 AND remote = ?2", [account, remote], |r| r.get(0)).optional().ok().flatten().flatten()
+    }
+
     pub fn set_remote_state(&self, mailbox: i64, validity: u32, last: u32) -> Result<()> {
         self.db().execute(
             "UPDATE mailboxes SET remote_validity = ?2, remote_last = MAX(remote_last, ?3) WHERE id = ?1",
@@ -701,8 +768,20 @@ impl MailStore {
     /// Forgets a mailbox's messages (the provider's UIDVALIDITY changed); apps
     /// see a new UIDVALIDITY and resync.
     pub fn reset_mailbox(&self, mailbox: i64) -> Result<()> {
+        self.empty_mailbox(mailbox, false)
+    }
+
+    /// `gone`: the provider no longer has the folder.
+    fn empty_mailbox(&self, mailbox: i64, gone: bool) -> Result<()> {
+        let of = self.remote_of(mailbox);
         {
             let c = self.db();
+            if let Some((account, remote)) = &of {
+                Self::forget_ops_from(&c, account, remote, gone)?;
+            }
+            if gone {
+                c.execute("DELETE FROM doomed WHERE mailbox = ?1", [mailbox])?;
+            }
             c.execute("DELETE FROM messages WHERE link IN (SELECT id FROM messages WHERE mailbox = ?1)", [mailbox])?;
             c.execute("DELETE FROM messages WHERE mailbox = ?1", [mailbox])?;
             c.execute(
@@ -911,6 +990,54 @@ impl MailStore {
         }
     }
 
+    /// Once for the messages indexed when search read only the first piece of
+    /// their text (see `reading`): those in several pieces, again.
+    pub fn index_every_piece(&self) {
+        let done: bool = self.db().query_row("SELECT COUNT(*) FROM meta WHERE key = 'every_piece'", [], |r| r.get(0)).unwrap_or(true);
+        if done {
+            return;
+        }
+        let (mut after, mut n) = (0i64, 0);
+        loop {
+            let rows: Vec<(i64, String, Vec<u8>)> = {
+                let c = self.db();
+                let mut st = c.prepare("SELECT rowid, hash, data FROM blobs WHERE rowid > ?1 ORDER BY rowid LIMIT 100").unwrap();
+                st.query_map([after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().filter_map(Result::ok).collect()
+            };
+            let Some(last) = rows.last().map(|r| r.0) else { break };
+            after = last;
+            let texts: Vec<(String, String)> = rows
+                .into_iter()
+                .filter_map(|(_, hash, data)| {
+                    let raw = unpack(data);
+                    let pieces = mail_parser::MessageParser::default().parse(&raw)?.text_body.len();
+                    (pieces > 1).then(|| (hash, search_text(&raw)))
+                })
+                .collect();
+            let again = {
+                let c = self.db();
+                c.unchecked_transaction().and_then(|tx| {
+                    for (hash, text) in &texts {
+                        tx.execute("DELETE FROM search WHERE rowid IN (SELECT id FROM searched WHERE hash = ?1)", [hash])?;
+                        tx.execute("DELETE FROM searched WHERE hash = ?1", [hash])?;
+                        index_text(&tx, hash, text)?;
+                    }
+                    tx.commit()
+                })
+            };
+            if let Err(e) = again {
+                tracing::warn!("search index: {e}");
+                return;
+            }
+            n += texts.len();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = self.db().execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('every_piece', 1)", []);
+        if n > 0 {
+            tracing::info!("search index: {n} messages in several pieces read whole");
+        }
+    }
+
     /// The messages (their blobs) with every word typed (see
     /// `search_query`); None until the index has them all.
     pub fn search(&self, typed: &str) -> Option<HashSet<String>> {
@@ -996,18 +1123,13 @@ impl MailStore {
                 return Ok((id, false));
             }
             let blob = Self::put_blob(&c, &packed)?;
-            let doomed = c.execute("DELETE FROM doomed WHERE rowid = (SELECT rowid FROM doomed WHERE mailbox = ?1 AND blob = ?2 LIMIT 1)", params![mailbox, blob])?;
-            if doomed > 0 {
-                drop(c);
-                if let Some((account, remote)) = self.remote_of(mailbox) {
-                    self.enqueue(&account, &Op::Expunge { remote, uid: remote_uid })?;
-                }
+            if self.settle_doomed(&c, mailbox, remote_uid, "blob = ?2", &blob)? {
                 return Ok((0, false));
             }
             let placeholder: Option<i64> = c
                 .query_row(
                     "SELECT id FROM messages WHERE mailbox = ?1 AND remote_uid IS NULL AND link IS NULL
-                     AND (blob = ?2 OR (message_id != '' AND message_id = ?3)) ORDER BY id LIMIT 1",
+                     AND (blob = ?2 OR (message_id != '' AND message_id = ?3)) ORDER BY blob = ?2 DESC, id LIMIT 1",
                     params![mailbox, blob, mid],
                     |r| r.get(0),
                 )
@@ -1016,10 +1138,45 @@ impl MailStore {
                 c.execute("UPDATE messages SET remote_uid = ?2 WHERE id = ?1", params![id, remote_uid])?;
                 return Ok((id, false));
             }
+            // Some providers (Exchange) write a message saved there their own
+            // way: known by its Message-ID, when no other here has it.
+            if !mid.is_empty() && self.settle_doomed(&c, mailbox, remote_uid, "message_id = ?2", &mid)? {
+                return Ok((0, false));
+            }
             Self::insert_row(&c, mailbox, &blob, &join_flags(flags), date, raw.len(), &mid, Some(remote_uid), None)?
         };
         self.notify();
         Ok((id, true))
+    }
+
+    /// A message the provider shows that was deleted or moved on here before
+    /// it did (its `doomed` row found by `key`, ?2): so it is there now.
+    fn settle_doomed(&self, c: &Connection, mailbox: i64, uid: u32, key: &str, value: &str) -> Result<bool> {
+        let found: Option<(i64, Option<i64>, Option<u32>)> = c
+            .query_row(&format!("SELECT rowid, onward, onward_uid FROM doomed WHERE mailbox = ?1 AND {key} AND at > ?3 ORDER BY rowid LIMIT 1"), params![mailbox, value, now() - 7 * 86400], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((row, onward, onward_uid)) = found else { return Ok(false) };
+        c.execute("DELETE FROM doomed WHERE rowid = ?1", [row])?;
+        let Some((account, remote)) = mailbox_remote(c, mailbox) else { return Ok(false) };
+        let op = match onward {
+            None => Op::Expunge { remote, uid },
+            Some(folder) => {
+                let waits: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM messages WHERE mailbox = ?1 AND uid = ?2 AND remote_uid IS NULL)",
+                    params![folder, onward_uid],
+                    |r| r.get(0),
+                )?;
+                match mailbox_remote(c, folder).filter(|_| waits) {
+                    Some((_, to)) => Op::Move { remote, uid, to, placed: onward_uid },
+                    None => return Ok(false),
+                }
+            }
+        };
+        Self::queue(c, &account, &op, None)?;
+        self.waker(&account).notify_one();
+        Ok(true)
     }
 
     pub fn messages(&self, mailbox: i64) -> Vec<Msg> {
@@ -1268,27 +1425,9 @@ impl MailStore {
 
     // Changes from mail apps
 
-    /// For the provider; a retired account's changes stay here.
-    fn enqueue(&self, account: &str, op: &Op) -> Result<()> {
-        let c = self.db();
-        let retired = c
-            .query_row("SELECT data FROM accounts WHERE id = ?1", [account], |r| r.get::<_, String>(0))
-            .optional()?
-            .and_then(|d| serde_json::from_str::<crate::accounts::Account>(&d).ok())
-            .is_some_and(|a| a.retired.is_some());
-        if retired {
-            return Ok(());
-        }
-        c.execute("INSERT INTO ops (account, op) VALUES (?1, ?2)", params![account, serde_json::to_string(op)?])?;
-        drop(c);
-        self.waker(account).notify_one();
-        Ok(())
-    }
-
     /// The account and provider mailbox name a local mailbox mirrors.
     fn remote_of(&self, mailbox: i64) -> Option<(String, String)> {
-        let m = self.mailbox(mailbox)?;
-        Some((m.account?, m.remote?))
+        mailbox_remote(&self.db(), mailbox)
     }
 
     /// Where a message of `account` filed into `target` goes: `target` if it
@@ -1390,6 +1529,7 @@ impl MailStore {
         for &id in ids {
             let Some(m) = self.message(id) else { continue };
             let src = self.source(m.clone());
+            let remote = self.remote_of(src.mailbox);
             let old = src.flags.clone();
             let has = |list: &[String], f: &String| list.iter().any(|x| x.eq_ignore_ascii_case(f));
             let new: Vec<String> = match mode {
@@ -1411,9 +1551,15 @@ impl MailStore {
                 let c = self.db();
                 let modseq = Self::next_modseq(&c)?;
                 c.execute("UPDATE messages SET flags = ?2, modseq = ?3 WHERE id = ?1 OR link = ?1", params![src.id, join_flags(&new), modseq])?;
-            }
-            if let (Some(uid), Some((account, remote))) = (src.remote_uid, self.remote_of(src.mailbox)) {
-                self.enqueue(&account, &Op::Flags { remote, uid, add, remove })?;
+                if let Some((account, remote)) = remote {
+                    // Still on its way: the provider is told once it has it.
+                    let (uid, placed) = match src.remote_uid {
+                        Some(uid) => (uid, None),
+                        None => (0, Some(src.uid)),
+                    };
+                    Self::queue(&c, &account, &Op::Flags { remote, uid, add, remove, placed }, None)?;
+                    self.waker(&account).notify_one();
+                }
             }
             out.push((id, new));
         }
@@ -1426,24 +1572,19 @@ impl MailStore {
         for &id in ids {
             let Some(m) = self.message(id) else { continue };
             let src = self.source(m);
-            match (src.remote_uid, self.remote_of(src.mailbox)) {
-                (Some(uid), Some((account, remote))) => self.enqueue(&account, &Op::Expunge { remote, uid })?,
-                // Not at the provider yet: it won't be (a draft saved again before it got there).
-                // Not at the provider yet: it won't be, if the append is still
-                // waiting; if it is on its way, it goes as soon as it comes back.
-                (None, Some((account, _))) => {
-                    let c = self.db();
-                    let cancelled = c.execute(
-                        "DELETE FROM ops WHERE account = ?1 AND instr(op, '\"op\":\"append\"') > 0 AND instr(op, ?2) > 0",
-                        params![account, src.blob],
-                    )?;
-                    if cancelled == 0 {
-                        c.execute("INSERT INTO doomed (mailbox, blob) VALUES (?1, ?2)", params![src.mailbox, src.blob])?;
-                    }
-                }
-                _ => {}
-            }
+            let of = self.remote_of(src.mailbox);
             let c = self.db();
+            let Some(src) = row(&c, src.id)? else { continue };
+            if let Some((account, remote)) = of {
+                match src.remote_uid {
+                    Some(uid) => Self::queue(&c, &account, &Op::Expunge { remote, uid }, None)?,
+                    // Not at the provider yet (a draft saved again before it got
+                    // there): it won't be; if it is on its way, it goes as soon
+                    // as it is seen there.
+                    None => self.call_off(&c, &account, &remote, &src)?,
+                }
+                self.waker(&account).notify_one();
+            }
             c.execute("DELETE FROM messages WHERE id = ?1 OR link = ?1 OR id = ?2", params![src.id, id])?;
         }
         self.notify();
@@ -1453,7 +1594,12 @@ impl MailStore {
     /// COPY or MOVE to `target`; the new rows are placeholders until the sync
     /// fetches them. Returns (source uid, new uid) pairs for COPYUID.
     /// Into a node, each message goes to the node's folder in its own account.
+    /// All of them or none: those that can't go are refused first.
     pub fn copy(&self, ids: &[i64], target: i64, moving: bool) -> Result<Vec<(u32, u32)>> {
+        for &id in ids {
+            let Some(m) = self.message(id) else { continue };
+            self.can_go(&self.source(m), target, moving)?;
+        }
         let mut pairs = Vec::new();
         for &id in ids {
             let Some(m) = self.message(id) else { continue };
@@ -1466,32 +1612,59 @@ impl MailStore {
             }
             let new_id = {
                 let c = self.db();
-                let mid: String = c.query_row("SELECT message_id FROM messages WHERE id = ?1", [src.id], |r| r.get(0))?;
-                Self::insert_row(&c, folder, &src.blob, &join_flags(&src.flags), src.date, src.size as usize, &mid, None, None)?
-            };
-            pairs.push((m.uid, self.uid_in(target, new_id)));
-            match (src.remote_uid, remote) {
-                (Some(uid), Some((account, remote))) if account == t_account => {
-                    let op = if moving {
-                        Op::Move { remote, uid, to: t_remote.clone() }
-                    } else {
-                        Op::Copy { remote, uid, to: t_remote.clone() }
-                    };
-                    self.enqueue(&account, &op)?;
-                }
-                (uid, remote) => {
-                    self.enqueue(&t_account, &Op::Append { to: t_remote.clone(), blob: src.blob.clone(), flags: src.flags.clone() })?;
-                    if moving && let (Some(uid), Some((account, remote))) = (uid, remote) {
-                        self.enqueue(&account, &Op::Expunge { remote, uid })?;
+                let tx = c.unchecked_transaction()?;
+                // As it is now: the sync may just have seen it at the provider.
+                let Some(src) = row(&tx, src.id)? else { continue };
+                let mid: String = tx.query_row("SELECT message_id FROM messages WHERE id = ?1", [src.id], |r| r.get(0))?;
+                let new_id = Self::insert_row(&tx, folder, &src.blob, &join_flags(&src.flags), src.date, src.size as usize, &mid, None, None)?;
+                let uid_there: u32 = tx.query_row("SELECT uid FROM messages WHERE id = ?1", [new_id], |r| r.get(0))?;
+                let placed = Some(uid_there);
+                let to = t_remote.clone();
+                match (src.remote_uid, &remote) {
+                    (Some(uid), Some((account, remote))) if *account == t_account => {
+                        let remote = remote.clone();
+                        let op = if moving { Op::Move { remote, uid, to, placed } } else { Op::Copy { remote, uid, to, placed } };
+                        Self::queue(&tx, account, &op, None)?;
+                    }
+                    (None, Some((account, remote))) if moving && *account == t_account => self.send_on(&tx, account, remote, &src, (new_id, folder, uid_there, &to))?,
+                    (uid, remote) => {
+                        let from = uid.filter(|_| moving).zip(remote.clone()).map(|(uid, (account, remote))| (account, remote, uid));
+                        Self::queue(&tx, &t_account, &Op::Append { to, blob: src.blob.clone(), flags: src.flags.clone(), placed, from }, None)?;
                     }
                 }
-            }
-            if moving {
-                self.db().execute("DELETE FROM messages WHERE id = ?1 OR link = ?1 OR id = ?2", params![src.id, id])?;
-            }
+                if moving {
+                    tx.execute("DELETE FROM messages WHERE id = ?1 OR link = ?1 OR id = ?2", params![src.id, id])?;
+                }
+                tx.commit()?;
+                new_id
+            };
+            self.waker(&t_account).notify_one();
+            pairs.push((m.uid, self.uid_in(target, new_id)));
         }
         self.notify();
         Ok(pairs)
+    }
+
+    /// Whether `src` can be copied or moved to `target`: not from the copy
+    /// here (another account, or not at the provider yet) if its attachments
+    /// aren't kept, and not out of its account into one that doesn't sync, or
+    /// before its provider has it.
+    fn can_go(&self, src: &Msg, target: i64, moving: bool) -> Result<()> {
+        let account = self.remote_of(src.mailbox).map(|r| r.0);
+        let (_, t_account, _) = self.landing(target, account.as_deref())?;
+        let same = account.as_deref() == Some(t_account.as_str());
+        if same && (moving || src.remote_uid.is_some()) {
+            return Ok(());
+        }
+        let stripped: bool =
+            self.db().query_row("SELECT EXISTS (SELECT 1 FROM facts WHERE hash = ?1 AND removed > 0)", [&src.blob], |r| r.get(0))?;
+        ensure!(!stripped, "valet keeps this message without its attachments: only its own account can copy or move it with them");
+        if moving && !same {
+            ensure!(src.remote_uid.is_some() || account.is_none(), "this message is still on its way to its folder: try again in a moment");
+            let stays = self.accounts().iter().any(|a| a.id == t_account && a.retired.is_some());
+            ensure!(!stays, "that account no longer syncs: a message moved there would leave its own");
+        }
+        Ok(())
     }
 
     /// APPEND: returns the new UID (in `target`).
@@ -1508,16 +1681,20 @@ impl MailStore {
             _ => None,
         };
         let (folder, account, remote) = self.landing(target, from.as_deref())?;
+        // An app's copy of what it sent, where the provider keeps its own.
+        let twice = self.accounts().iter().any(|a| a.id == account && a.saves_sent()) && self.special_folder(&account, "\\Sent") == Some(folder);
+        let due = twice.then(|| now() + ops::SENT_WAIT);
         let packed = Packed::of(raw);
         let id = {
             let c = self.db();
             let blob = Self::put_blob(&c, &packed)?;
             let mid = message_id(raw);
             let id = Self::insert_row(&c, folder, &blob, &join_flags(flags), date, raw.len(), &mid, None, None)?;
-            drop(c);
-            self.enqueue(&account, &Op::Append { to: remote, blob, flags: flags.to_vec() })?;
+            let placed = Some(c.query_row("SELECT uid FROM messages WHERE id = ?1", [id], |r| r.get(0))?);
+            Self::queue(&c, &account, &Op::Append { to: remote, blob, flags: flags.to_vec(), placed, from: None }, due)?;
             id
         };
+        self.waker(&account).notify_one();
         self.notify();
         Ok(id)
     }
@@ -1532,22 +1709,6 @@ impl MailStore {
             .filter_map(Result::ok)
             .filter_map(|(id, s)| serde_json::from_str(&s).ok().map(|op| (id, op)))
             .collect()
-    }
-
-    pub fn op_done(&self, id: i64) {
-        let _ = self.db().execute("DELETE FROM ops WHERE id = ?1", [id]);
-    }
-
-    /// Records a failure; after 5 the op is dropped. True if dropped.
-    pub fn op_failed(&self, id: i64, error: &str) -> bool {
-        let c = self.db();
-        let _ = c.execute("UPDATE ops SET tries = tries + 1, error = ?2 WHERE id = ?1", params![id, error]);
-        let tries: i64 = c.query_row("SELECT tries FROM ops WHERE id = ?1", [id], |r| r.get(0)).unwrap_or(99);
-        if tries >= 5 {
-            let _ = c.execute("DELETE FROM ops WHERE id = ?1", [id]);
-            return true;
-        }
-        false
     }
 
     pub fn pending_ops(&self, account: &str) -> (usize, Option<String>) {
@@ -1966,7 +2127,7 @@ mod tests {
         // Flagging from INBOX changes the account row and queues one op.
         s.store(&[linked.id], &StoreMode::Add, &["\\Seen".into()]).unwrap();
         assert_eq!(s.message(id).unwrap().flags, ["\\Seen"]);
-        assert_eq!(s.ops("work"), [(1, Op::Flags { remote: "INBOX".into(), uid: 7, add: vec!["\\Seen".into()], remove: vec![] })]);
+        assert_eq!(s.ops("work"), [(1, Op::Flags { remote: "INBOX".into(), uid: 7, add: vec!["\\Seen".into()], remove: vec![], placed: None })]);
         assert_eq!(s.count(all), (1, 0));
 
         s.expunge(&[linked.id]).unwrap();
@@ -1992,6 +2153,8 @@ mod tests {
         let aid = s.messages(archive)[0].id;
         s.copy(&[aid], gmail, true).unwrap();
         assert!(matches!(&s.ops("g")[0].1, Op::Append { to, .. } if to == "Keep"));
+        assert!(matches!(s.ops("work").last().unwrap().1, Op::Move { .. }), "not before it is there");
+        s.op_done(s.ops("g")[0].0);
         assert!(matches!(s.ops("work").last().unwrap().1, Op::Expunge { uid: 30, .. }));
         let kept = s.messages(gmail)[0].id;
         let empty = s.create_node(None, "Empty").unwrap();

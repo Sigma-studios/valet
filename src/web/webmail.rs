@@ -3,8 +3,6 @@
 //! the tree's editor. It works on valet's copy, like the mail apps do, so
 //! what happens here reaches the providers and the apps.
 
-use std::borrow::Cow;
-
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -50,6 +48,58 @@ fn everyone(a: Option<&mail_parser::Address>) -> String {
             .join(", ")
     })
     .unwrap_or_default()
+}
+
+/// `everyone`, as To and Cc are typed: a name with a comma, brackets… goes
+/// in quotes, or it would read as something else.
+fn typed(a: Option<&mail_parser::Address>) -> String {
+    a.map(|a| a.iter().filter_map(|x| Some(typed_one(x.name(), x.address()?))).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+}
+
+fn typed_one(name: Option<&str>, addr: &str) -> String {
+    let name: String = name.unwrap_or("").trim().chars().filter(|c| !c.is_control()).collect();
+    if name.is_empty() {
+        addr.to_string()
+    } else if name.chars().all(|c| c.is_alphanumeric() || " '-_.&".contains(c)) {
+        format!("{name} <{addr}>")
+    } else {
+        format!("\"{}\" <{addr}>", name.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+/// The people typed in To, Cc or Bcc, separated by commas or semicolons
+/// (not those within quotes).
+fn recipients(s: &str) -> anyhow::Result<lettre::message::Mailboxes> {
+    let (mut pieces, mut quoted, mut escaped) = (vec![String::new()], false, false);
+    for c in s.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' | ';' | '\n' if !quoted => {
+                pieces.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        pieces.last_mut().unwrap().push(c);
+    }
+    pieces
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.parse::<lettre::message::Mailbox>()
+                .ok()
+                .or_else(|| {
+                    // A name typed with brackets, a colon…, not quoted.
+                    let (name, addr) = p.strip_suffix('>')?.rsplit_once('<')?;
+                    let name = name.trim().trim_matches('"').trim();
+                    Some(lettre::message::Mailbox::new((!name.is_empty()).then(|| name.to_string()), addr.trim().parse().ok()?))
+                })
+                .ok_or_else(|| anyhow::anyhow!("“{p}” isn't an email address"))
+        })
+        .collect()
 }
 
 fn addresses_of(a: Option<&mail_parser::Address>) -> Vec<String> {
@@ -889,11 +939,11 @@ fn facts(app: &App, blob: &str) -> Option<Arc<Facts>> {
     };
     let mut to = people(m.to());
     to.extend(people(m.cc()));
-    let html_body = has_html_body(&m);
+    let cids = cids_shown(&m);
     let f = Arc::new(Facts {
         from: people(m.from()),
         to,
-        attachment: m.attachments().any(|a| shown_attachment(a, html_body) && !crate::invites::is_calendar(a)),
+        attachment: m.attachments().any(|a| shown_attachment(a, &cids) && !crate::invites::is_calendar(a)),
         invite: crate::invites::is_invitation(&m),
     });
     kept().insert(blob.to_string(), f.clone());
@@ -924,7 +974,7 @@ fn summary(app: &App, blob: &str) -> Arc<Summary> {
         subject: parsed.as_ref().and_then(|p| p.subject().map(str::to_string)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "(no subject)".into()),
         from: parsed.as_ref().map(|p| who(p.from())).unwrap_or_default(),
         to: parsed.as_ref().map(|p| who(p.to())).unwrap_or_default(),
-        preview: parsed.as_ref().and_then(|p| p.body_text(0).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect())).unwrap_or_default(),
+        preview: parsed.as_ref().map(|p| crate::reading::text(p).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect()).unwrap_or_default(),
     });
     let mut all = kept();
     // A bound, for a server listing every folder from end to end.
@@ -1573,8 +1623,9 @@ fn reader(app: &App, id: i64, q: &ListQuery, pane: Option<(i64, String)>) -> Opt
     let raw = app.mail.blob(&src.blob).unwrap_or_default();
     let m = parse(&raw)?;
     let subject = m.subject().filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)").to_string();
-    let html_body = has_html_body(&m);
-    let remote = html_body && m.body_html(0).is_some_and(|h| has_remote(&h));
+    let html = crate::reading::html(&m);
+    let remote = html.as_deref().is_some_and(has_remote);
+    let cids = cids_shown(&m);
     let images = q.images.is_some();
     let back = pane.as_ref().map(|(b, _)| *b).unwrap_or(row.mailbox);
     let close = pane.as_ref().map(|(_, l)| l.clone()).unwrap_or_else(|| format!("/box/{back}"));
@@ -1591,7 +1642,7 @@ fn reader(app: &App, id: i64, q: &ListQuery, pane: Option<(i64, String)>) -> Opt
     let attachments: Vec<(usize, String, usize, bool)> = m
         .attachments()
         .enumerate()
-        .filter(|(_, a)| shown_attachment(a, html_body) || removed_size(a).is_some())
+        .filter(|(_, a)| shown_attachment(a, &cids) || removed_size(a).is_some())
         .map(|(i, a)| {
             use mail_parser::MimeHeaders;
             let name = a.attachment_name().unwrap_or("attachment").to_string();
@@ -1693,7 +1744,7 @@ fn reader(app: &App, id: i64, q: &ListQuery, pane: Option<(i64, String)>) -> Opt
                     @let cc = everyone(m.cc()); @if !cc.is_empty() { br; "Cc " (cc) } }
                 div.meta { (time(src.date, true)) " · " (place_name(&folder)) }
             }
-            @if html_body {
+            @if html.is_some() {
                 @if remote && !images {
                     div.notice { "Remote images are blocked, so the sender can't see you opened this. "
                         a href=(with_images) { "Show them" } }
@@ -1703,7 +1754,7 @@ fn reader(app: &App, id: i64, q: &ListQuery, pane: Option<(i64, String)>) -> Opt
                     referrerpolicy="no-referrer"
                     onload="const d=this.contentDocument; if (d) this.style.height = (d.documentElement.scrollHeight + 4) + 'px'" {}
             } @else {
-                pre { (m.body_text(0).unwrap_or(Cow::Borrowed(""))) }
+                pre { (crate::reading::text(&m)) }
             }
             @if !attachments.is_empty() {
                 div.atts {
@@ -1740,19 +1791,23 @@ fn human_size(n: usize) -> String {
     }
 }
 
-/// mail-parser turns a text-only message into HTML too: only real HTML goes in the frame.
-fn has_html_body(m: &mail_parser::Message) -> bool {
-    m.html_body.first().and_then(|&i| m.part(i)).is_some_and(|p| p.is_text_html())
-}
-
 /// The size an attachment had, if valet removed it (see `mime::strip`).
 fn removed_size(p: &mail_parser::MessagePart) -> Option<usize> {
     p.headers.iter().find(|h| h.name.as_str().eq_ignore_ascii_case(crate::mime::REMOVED)).and_then(|h| h.value.as_text()?.trim().parse().ok())
 }
 
-/// Listed under the message: not an image its HTML shows.
-fn shown_attachment(a: &mail_parser::MessagePart, html_body: bool) -> bool {
-    !is_inline_image(a) || !html_body
+/// Listed under the message: not an image its HTML shows. (A Content-ID isn't
+/// enough to tell: Gmail gives one to every photo attached.)
+fn shown_attachment(a: &mail_parser::MessagePart, cids: &std::collections::HashSet<String>) -> bool {
+    !crate::reading::image_id(a).is_some_and(|id| cids.contains(&id))
+}
+
+/// The Content-IDs of the images the message's HTML shows.
+fn cids_shown(m: &mail_parser::Message) -> std::collections::HashSet<String> {
+    if !m.attachments().any(|a| crate::reading::image_id(a).is_some()) {
+        return Default::default();
+    }
+    crate::reading::html(m).map(|h| crate::reading::cids(&h)).unwrap_or_default()
 }
 
 fn is_inline_image(p: &mail_parser::MessagePart) -> bool {
@@ -1779,7 +1834,7 @@ pub async fn html_body(State(app): St, headers: HeaderMap, Path(id): Path<i64>, 
     let Some((_, src, _)) = locate(&app, id) else { return StatusCode::NOT_FOUND.into_response() };
     let raw = app.mail.blob(&src.blob).unwrap_or_default();
     let Some(m) = parse(&raw) else { return StatusCode::NOT_FOUND.into_response() };
-    let body = m.body_html(0).unwrap_or_default();
+    let body = crate::reading::html(&m).unwrap_or_else(|| mail_parser::decoders::html::text_to_html(&crate::reading::text(&m)));
     let body = no_link_targets(&cid_links(&body, id));
     let remote = if q.images.is_some() { " https: http:" } else { "" };
     let csp = format!(
@@ -1931,7 +1986,7 @@ fn file_type(ctype: Option<String>, name: &str) -> (String, String) {
     (ctype, name)
 }
 
-fn part_response(p: &mail_parser::MessagePart, download: bool) -> Response {
+fn part_response(m: &mail_parser::Message, p: &mail_parser::MessagePart, download: bool) -> Response {
     use mail_parser::MimeHeaders;
     let ctype = p.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase());
     let name = p.attachment_name().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("attachment").replace(['"', '\\', '\r', '\n', '/'], "_");
@@ -1946,7 +2001,7 @@ fn part_response(p: &mail_parser::MessagePart, download: bool) -> Response {
         let ascii: String = name.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '_' }).collect();
         b = b.header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{enc}"));
     }
-    b.body(Body::from(p.contents().to_vec())).unwrap()
+    b.body(Body::from(crate::reading::bytes(m, p))).unwrap()
 }
 
 pub async fn attachment(State(app): St, headers: HeaderMap, Path((id, n)): Path<(i64, usize)>) -> Response {
@@ -1955,7 +2010,7 @@ pub async fn attachment(State(app): St, headers: HeaderMap, Path((id, n)): Path<
     let raw = app.mail.blob(&src.blob).unwrap_or_default();
     let Some(m) = parse(&raw) else { return StatusCode::NOT_FOUND.into_response() };
     match m.attachments().nth(n) {
-        Some(p) => part_response(p, true),
+        Some(p) => part_response(&m, p, true),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1969,7 +2024,7 @@ pub async fn cid(State(app): St, headers: HeaderMap, Path((id, cid)): Path<(i64,
     let want = cid.trim_matches(['<', '>']);
     let found = m.parts.iter().find(|p| p.content_id().is_some_and(|c| c.trim_matches(['<', '>']).eq_ignore_ascii_case(want)));
     match found {
-        Some(p) if is_inline_image(p) => part_response(p, false),
+        Some(p) if is_inline_image(p) => part_response(&m, p, false),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -2794,6 +2849,8 @@ struct Draft {
     /// The message whose attachments go along (the forwarded one, or the
     /// draft last saved), minus those in `drop`.
     carry: Option<i64>,
+    /// How many of them the page listed.
+    listed: usize,
     drop: Vec<usize>,
     /// Attachments unticked earlier, set aside (see `MailStore::set_aside`),
     /// and whether each is ticked again.
@@ -2811,11 +2868,110 @@ fn prefixed(prefix: &str, subject: &str) -> String {
 /// What a message reads as, in HTML fit to quote or edit: its HTML part
 /// cleaned up, or its text.
 fn quotable_html(m: &mail_parser::Message) -> String {
-    let real_html = m.html_body.first().and_then(|&i| m.part(i)).is_some_and(|p| p.is_text_html());
-    match (real_html, m.body_html(0)) {
-        (true, Some(h)) => clean(&h),
-        _ => mail_parser::decoders::html::text_to_html(&m.body_text(0).unwrap_or_default()),
+    match crate::reading::html(m) {
+        Some(h) => clean(&h),
+        None => mail_parser::decoders::html::text_to_html(&crate::reading::text(m)),
     }
+}
+
+/// `quotable_html`, with the images the message shows in it: for writing a
+/// draft on, or forwarding.
+fn editable_html(m: &mail_parser::Message, draft: bool) -> String {
+    use base64::Engine;
+    let Some(mut html) = crate::reading::html(m) else { return quotable_html(m) };
+    let shown = shown_images(m, draft);
+    if !shown.is_empty() {
+        let urls: std::collections::HashMap<String, String> = m
+            .attachments()
+            .enumerate()
+            .filter(|(i, _)| shown.contains(i))
+            .filter_map(|(_, a)| {
+                let data = base64::engine::general_purpose::STANDARD.encode(a.contents());
+                Some((crate::reading::image_id(a)?, format!("data:{};base64,{data}", image_type(a)?)))
+            })
+            .collect();
+        html = with_images(&html, &urls);
+    }
+    clean(&html)
+}
+
+/// The type of an image a page can show.
+fn image_type(p: &mail_parser::MessagePart) -> Option<&'static str> {
+    use mail_parser::MimeHeaders;
+    let sub = p.content_type()?.subtype()?.to_ascii_lowercase();
+    IMAGE_TYPES.into_iter().find(|t| t.strip_prefix("image/") == Some(if sub == "jpg" { "jpeg" } else { &sub }))
+}
+
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The images (their place among the attachments) `editable_html` puts in
+/// the text; the others go along as attachments. In a forwarded message,
+/// none past 5 MB in all: they would be saved again with every draft.
+fn shown_images(m: &mail_parser::Message, draft: bool) -> Vec<usize> {
+    let cids = cids_shown(m);
+    let shown: Vec<(usize, usize)> = m
+        .attachments()
+        .enumerate()
+        .filter(|(_, a)| image_type(a).is_some() && removed_size(a).is_none() && crate::reading::image_id(a).is_some_and(|id| cids.contains(&id)))
+        .map(|(i, a)| (i, a.contents().len()))
+        .collect();
+    if !draft && shown.iter().map(|(_, n)| n).sum::<usize>() > 5 * 1024 * 1024 {
+        return vec![];
+    }
+    shown.into_iter().map(|(i, _)| i).collect()
+}
+
+/// `html` with each `cid:` address known replaced by the image itself.
+fn with_images(html: &str, urls: &std::collections::HashMap<String, String>) -> String {
+    let low = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut at = 0;
+    for (i, _) in low.match_indices("cid:") {
+        let id = low[i + 4..].split(['"', '\'', ')', '>', '<', ' ', '\r', '\n', '\t']).next().unwrap_or("");
+        let known = urls.get(percent_encoding::percent_decode_str(id).decode_utf8_lossy().as_ref());
+        if let Some(url) = known.filter(|_| i >= at && low[..i].ends_with(['"', '\'', '=', '('])) {
+            out.push_str(&html[at..i]);
+            out.push_str(url);
+            at = i + 4 + id.len();
+        }
+    }
+    out.push_str(&html[at..]);
+    out
+}
+
+/// The images in what was written (pasted, or of a forwarded message), taken
+/// out to go as parts of the message: many mail apps don't show an image
+/// written in the HTML itself. The HTML then says `cid:` and its id; each
+/// image: id, type, bytes. `html` is as `clean` leaves it.
+fn take_images(html: &str) -> (String, Vec<(String, String, Vec<u8>)>) {
+    use base64::Engine;
+    let (mut out, mut images) = (String::with_capacity(html.len()), Vec::new());
+    let mut rest = html;
+    while let Some(tag) = rest.find("<img ") {
+        // The tag's end: a `>` within quotes isn't it.
+        let mut quoted = false;
+        let end = rest[tag..].find(|c| { quoted ^= c == '"'; c == '>' && !quoted }).map_or(rest.len(), |n| tag + n);
+        let found = rest[tag..end].find(" src=\"data:").and_then(|n| {
+            let from = tag + n + " src=\"".len();
+            let to = from + rest[from..end].find('"')?;
+            let (ctype, data) = rest[from + "data:".len()..to].split_once(";base64,")?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.split_whitespace().collect::<String>()).ok()?;
+            Some((from, to, ctype.to_string(), bytes))
+        });
+        match found {
+            Some((from, to, ctype, bytes)) => {
+                let id = format!("{}@valet", uuid::Uuid::new_v4().simple());
+                out.push_str(&rest[..from]);
+                out.push_str(&format!("cid:{id}"));
+                images.push((id, ctype, bytes));
+                out.push_str(&rest[to..end]);
+            }
+            None => out.push_str(&rest[..end]),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    (out, images)
 }
 
 /// HTML written in the editor (or pasted into it), reduced to what mail needs.
@@ -2823,7 +2979,13 @@ fn clean(html: &str) -> String {
     ammonia::Builder::default()
         .add_tags(["font", "center"])
         .add_generic_attributes(["align"])
-        .url_schemes(["http", "https", "mailto", "tel"].into_iter().collect())
+        .url_schemes(["http", "https", "mailto", "tel", "data"].into_iter().collect())
+        // Images pasted are in the HTML itself: those, and nothing else, may be.
+        .attribute_filter(|tag, name, value| {
+            let v: String = value.chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(32).collect::<String>().to_ascii_lowercase();
+            let image = tag == "img" && name == "src" && IMAGE_TYPES.iter().any(|t| v.strip_prefix("data:").and_then(|v| v.strip_prefix(t)).is_some_and(|v| v.starts_with(";base64,")));
+            (image || !v.starts_with("data:")).then_some(value.into())
+        })
         .clean(html)
         .to_string()
 }
@@ -2832,10 +2994,11 @@ fn escape(s: &str) -> String {
     maud::html! { (s) }.into_string()
 }
 
-/// The address of mine the message was sent to, for answering from it.
+/// The address of mine the message was sent to (or from), for answering from it.
 fn my_address(app: &App, m: &mail_parser::Message, account: Option<&str>) -> Option<String> {
     let accounts = app.accounts();
-    let mut to: Vec<String> = addresses_of(m.to());
+    let mut to: Vec<String> = addresses_of(m.from());
+    to.extend(addresses_of(m.to()));
     to.extend(addresses_of(m.cc()));
     to.extend(m.header_values("Delivered-To").filter_map(|v| v.as_text().map(str::to_string)));
     for addr in &to {
@@ -2873,11 +3036,11 @@ fn draft_for(app: &App, q: &ComposeQuery) -> Draft {
     if mode == "draft" {
         return Draft {
             from: addresses_of(m.from()).into_iter().next().unwrap_or_default(),
-            to: everyone(m.to()),
-            cc: everyone(m.cc()),
-            bcc: everyone(m.bcc()),
+            to: as_typed(&m, AS_TYPED[0]).unwrap_or_else(|| typed(m.to())),
+            cc: as_typed(&m, AS_TYPED[1]).unwrap_or_else(|| typed(m.cc())),
+            bcc: as_typed(&m, AS_TYPED[2]).unwrap_or_else(|| typed(m.bcc())),
             subject: subject.to_string(),
-            html: quotable_html(&m),
+            html: editable_html(&m, is_draft(&src, &folder)),
             in_reply_to: header_ids(m.in_reply_to()).join(" "),
             references: header_ids(m.references()).join(" "),
             carry: (m.attachment_count() > 0).then_some(id),
@@ -2896,24 +3059,25 @@ fn draft_for(app: &App, q: &ComposeQuery) -> Draft {
             escape(&when),
             escape(subject),
             escape(&everyone(m.to())),
-            quotable_html(&m)
+            editable_html(&m, is_draft(&src, &folder))
         );
         d.carry = (m.attachment_count() > 0).then_some(id);
         return d;
     }
-    d.to = if m.reply_to().is_some() { everyone(m.reply_to()) } else { everyone(m.from()) };
+    let mine = |a: &str| a.eq_ignore_ascii_case(&from) || app.accounts().iter().any(|x| x.sends_as(a));
+    // Answering a message I sent goes on with who it was for.
+    let i_wrote = addresses_of(m.from()).iter().any(|a| mine(a)) && addresses_of(m.to()).iter().any(|a| !mine(a));
+    let to = if i_wrote { m.to() } else { m.reply_to().or(m.from()) };
+    d.to = typed(to);
     if mode == "all" {
-        let mine = |a: &str| a.eq_ignore_ascii_case(&from) || app.accounts().iter().any(|x| x.sends_as(a));
+        let to: Vec<String> = addresses_of(to).iter().map(|a| a.to_lowercase()).collect();
         let mut others: Vec<String> = Vec::new();
         for x in [m.to(), m.cc()].into_iter().flatten().flat_map(|l| l.iter()) {
             let Some(addr) = x.address() else { continue };
-            if mine(addr) || d.to.to_lowercase().contains(&addr.to_lowercase()) {
+            if mine(addr) || to.contains(&addr.to_lowercase()) {
                 continue;
             }
-            others.push(match x.name().filter(|n| !n.trim().is_empty()) {
-                Some(n) => format!("{n} <{addr}>"),
-                None => addr.to_string(),
-            });
+            others.push(typed_one(x.name(), addr));
         }
         d.cc = others.join(", ");
     }
@@ -2932,29 +3096,37 @@ fn draft_for(app: &App, q: &ComposeQuery) -> Draft {
     d
 }
 
+/// Where a draft keeps To, Cc and Bcc as typed when they aren't addresses
+/// (yet): "jean" saved half-typed is still there when it's opened again.
+const AS_TYPED: [&str; 3] = ["X-Valet-To", "X-Valet-Cc", "X-Valet-Bcc"];
+
+fn as_typed(m: &mail_parser::Message, header: &'static str) -> Option<String> {
+    let kept = m.header(header)?.as_text()?.trim();
+    Some(percent_encoding::percent_decode_str(kept).decode_utf8_lossy().into_owned())
+}
+
 /// The attachments of message `carry`, by their place in it: name, content
-/// type, bytes.
+/// type, bytes. Not the images its text shows (they're in the HTML being
+/// written), nor what valet no longer has.
 fn carry_files(app: &App, carry: Option<i64>) -> Vec<(usize, File)> {
     use mail_parser::MimeHeaders;
-    let Some((_, src, _)) = carry.and_then(|c| locate(app, c)) else { return vec![] };
+    let Some((_, src, folder)) = carry.and_then(|c| locate(app, c)) else { return vec![] };
     let raw = app.mail.blob(&src.blob).unwrap_or_default();
     let Some(m) = parse(&raw) else { return vec![] };
+    let shown = shown_images(&m, is_draft(&src, &folder));
     m.attachments()
         .enumerate()
+        .filter(|(i, a)| !shown.contains(i) && removed_size(a).is_none())
         .map(|(i, a)| {
             let ct = a.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream"))).unwrap_or_default();
-            (i, (a.attachment_name().unwrap_or("attachment").to_string(), ct, a.contents().to_vec()))
+            (i, (a.attachment_name().unwrap_or("attachment").to_string(), ct, crate::reading::bytes(&m, a)))
         })
         .collect()
 }
 
 /// The names of the attachments message `carry` brings along.
 fn carried(app: &App, carry: Option<i64>) -> Vec<(usize, String)> {
-    use mail_parser::MimeHeaders;
-    let Some((_, src, _)) = carry.and_then(|c| locate(app, c)) else { return vec![] };
-    let raw = app.mail.blob(&src.blob).unwrap_or_default();
-    let Some(m) = parse(&raw) else { return vec![] };
-    m.attachments().enumerate().map(|(i, a)| (i, a.attachment_name().unwrap_or("attachment").to_string())).collect()
+    carry_files(app, carry).into_iter().map(|(i, (name, ..))| (i, name)).collect()
 }
 
 const EDITOR_CSS: &str = r#"
@@ -2977,6 +3149,9 @@ const EDITOR_SCRIPT: &str = r#"
   document.execCommand('defaultParagraphSeparator', false, 'div');
   const status = form.querySelector('.status');
   let dirty = false, saving = null, sending = false;
+  const picked = form.elements.files;
+  // valet takes 64 MB, and the text goes along.
+  const tooBig = () => [...picked.files].reduce((n, f) => n + f.size, 0) > 60 * 1024 * 1024;
   for (const b of form.querySelectorAll('.editor-bar button')) {
     b.addEventListener('mousedown', e => e.preventDefault());
     b.addEventListener('click', () => {
@@ -3015,9 +3190,10 @@ const EDITOR_SCRIPT: &str = r#"
   };
   async function save() {
     if (!dirty || saving || sending) return saving;
+    if (tooBig()) { status.textContent = 'Draft not saved: the files are too big (60 MB at most).'; return; }
     dirty = false; sync();
     const data = new FormData(form);
-    const hadFiles = data.getAll('files').some(f => f.size);
+    const went = [...picked.files];
     saving = (async () => {
       try {
         const r = await fetch('/compose/draft', { method: 'POST', body: data });
@@ -3025,7 +3201,12 @@ const EDITOR_SCRIPT: &str = r#"
         if (!r.ok) throw new Error(j.error || 'not saved');
         form.elements.draft_id.value = j.draft;
         form.elements.carry.value = j.draft;
-        if (hadFiles) form.elements.files.value = '';
+        // Those saved leave the field; one picked meanwhile stays in it.
+        const left = new DataTransfer();
+        for (const f of picked.files) if (!went.includes(f)) left.items.add(f);
+        if (went.length) picked.files = left.files;
+        // Reloaded, the page opens this draft.
+        history.replaceState(history.state, '', '/compose?draft=' + j.draft);
         show(j.attachments, j.aside);
         status.textContent = 'Draft saved ' + new Date().toLocaleTimeString([], valetTime.opts({ hour: '2-digit', minute: '2-digit' }));
         status.title = valetTime.note(Date.now());
@@ -3042,13 +3223,26 @@ const EDITOR_SCRIPT: &str = r#"
   form.querySelector('[data-save]').addEventListener('click', () => { dirty = true; save(); });
   form.addEventListener('submit', async e => {
     sync();
+    if (sending) { e.preventDefault(); return; }
     if (e.submitter && e.submitter.name === 'discard') { sending = true; return; }
+    if (tooBig()) { e.preventDefault(); status.textContent = 'Not sent: the files are too big (60 MB at most).'; return; }
     sending = true;
+    e.submitter?.classList.add('busy');
+    status.textContent = 'Sending…';
     if (saving) { e.preventDefault(); await saving; form.submit(); }
   });
-  window.addEventListener('pagehide', () => {
-    if (dirty && !sending) { sync(); navigator.sendBeacon('/compose/draft', new FormData(form)); }
+  // Back on the page from the browser's cache: usable again.
+  window.addEventListener('pageshow', e => {
+    if (!e.persisted) return;
+    sending = false; status.textContent = '';
+    form.querySelectorAll('.busy').forEach(b => b.classList.remove('busy'));
   });
+  // Leaving: what fits goes as a beacon; the rest (more than 64 KB) is
+  // tried as usual, which works when the app is only put in the background.
+  window.addEventListener('pagehide', () => {
+    if (dirty && !sending) { sync(); if (navigator.sendBeacon('/compose/draft', new FormData(form))) dirty = false; }
+  });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) save(); });
 })();
 "#;
 
@@ -3109,7 +3303,7 @@ const ADDRESS_SCRIPT: &str = r#"
     const f = items[i];
     if (!f) return;
     const { start, end } = part(el);
-    const name = f.name && /[,;"<>@()]/.test(f.name) ? '"' + f.name.replace(/"/g, '') + '"' : f.name;
+    const name = f.name && /[,;:"<>@()[\]\\]/.test(f.name) ? '"' + f.name.replace(/["\\]/g, '') + '"' : f.name;
     const one = name ? name + ' <' + f.address + '>' : f.address;
     const before = el.value.slice(0, start).replace(/\s*$/, start ? ' ' : '');
     const after = el.value.slice(end).replace(/^[,;]?\s*/, '');
@@ -3359,6 +3553,7 @@ fn compose_view(app: &App, d: &Draft, err: Option<&str>) -> Response {
                 }
                 label { "Attach files" input type="file" name="files" multiple; }
                 input type="hidden" name="html";
+                input type="hidden" name="token" value=(uuid::Uuid::new_v4());
                 input type="hidden" name="in_reply_to" value=(d.in_reply_to);
                 input type="hidden" name="references" value=(d.references);
                 input type="hidden" name="carry" value=(d.carry.map(|c| c.to_string()).unwrap_or_default());
@@ -3381,38 +3576,54 @@ fn compose_view(app: &App, d: &Draft, err: Option<&str>) -> Response {
 
 pub async fn compose(State(app): St, headers: HeaderMap, Query(q): Query<ComposeQuery>) -> Response {
     guard!(app, headers);
-    compose_view(&app, &draft_for(&app, &q), None)
-}
-
-/// Whether the provider puts mail sent through it in Sent by itself (then
-/// valet doesn't, or it would be there twice).
-fn saves_sent(acc: &Account) -> bool {
-    let smtp = acc.smtp.to_ascii_lowercase();
-    smtp.contains("gmail.com") || smtp.contains("office365.com") || smtp.contains("outlook.com")
+    let asked = q.reply.or(q.all).or(q.forward).or(q.draft);
+    let found = asked.and_then(|id| locate(&app, id));
+    let gone = match (&found, q.draft) {
+        (None, Some(_)) => Some("This draft isn't there any more: it was sent, discarded, or saved again since. Look in Drafts.".to_string()),
+        (None, None) if asked.is_some() => Some("The message isn't there any more.".to_string()),
+        _ => None,
+    };
+    // Attachments valet no longer has can't go along: said, not left out in silence.
+    let missing: Vec<String> = q
+        .forward
+        .and(found)
+        .and_then(|(_, src, _)| {
+            use mail_parser::MimeHeaders;
+            let raw = app.mail.blob(&src.blob)?;
+            Some(parse(&raw)?.attachments().filter(|a| removed_size(a).is_some()).map(|a| a.attachment_name().unwrap_or("attachment").to_string()).collect())
+        })
+        .unwrap_or_default();
+    let missing = (!missing.is_empty()).then(|| format!("Not kept in valet, so not forwarded: {}. Forward it from the provider's own site to send them.", missing.join(", ")));
+    compose_view(&app, &draft_for(&app, &q), gone.or(missing).as_deref())
 }
 
 /// An attachment: its name, content type and bytes.
 type File = (String, String, Vec<u8>);
 type Files = Vec<File>;
 
-/// The compose form, and the buttons pressed.
-async fn read_form(mut form: Multipart) -> (Draft, Files, std::collections::HashMap<String, String>) {
+/// The compose form, and the buttons pressed; what's wrong when it didn't
+/// come whole (cut off on the way, or too big): it's not to be sent or saved.
+async fn read_form(mut form: Multipart) -> Result<(Draft, Files, std::collections::HashMap<String, String>), String> {
+    let cut = |e: axum::extract::multipart::MultipartError| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE { "it's too big, attachments included (64 MB at most)".to_string() } else { "it was cut off on the way to valet".to_string() }
+    };
     let mut fields: std::collections::HashMap<String, String> = Default::default();
     // Each carried attachment comes with a box, ticked to keep it; an
     // unticked box isn't sent, so what goes is told apart from what's listed.
     let (mut carried, mut keep) = (Vec::<usize>::new(), Vec::<usize>::new());
     let (mut aside, mut take) = (Vec::<i64>::new(), Vec::<i64>::new());
     let mut files: Files = Vec::new();
-    while let Ok(Some(field)) = form.next_field().await {
+    while let Some(field) = form.next_field().await.map_err(cut)? {
         let name = field.name().unwrap_or("").to_string();
         if name == "files" {
             let filename = field.file_name().unwrap_or("").to_string();
             let ctype = field.content_type().unwrap_or("application/octet-stream").to_string();
-            let Ok(data) = field.bytes().await else { continue };
+            let data = field.bytes().await.map_err(cut)?;
             if !filename.is_empty() && !data.is_empty() {
                 files.push((filename, ctype, data.to_vec()));
             }
-        } else if let Ok(v) = field.text().await {
+        } else {
+            let v = field.text().await.map_err(cut)?;
             if name == "carried" {
                 carried.extend(v.parse::<usize>().ok());
             } else if name == "keep" {
@@ -3426,6 +3637,7 @@ async fn read_form(mut form: Multipart) -> (Draft, Files, std::collections::Hash
             }
         }
     }
+    let listed = carried.len();
     let drop = carried.into_iter().filter(|i| !keep.contains(i)).collect();
     let get = |k: &str| fields.get(k).cloned().unwrap_or_default();
     let draft = Draft {
@@ -3438,17 +3650,21 @@ async fn read_form(mut form: Multipart) -> (Draft, Files, std::collections::Hash
         in_reply_to: get("in_reply_to"),
         references: get("references"),
         carry: get("carry").parse().ok(),
+        listed,
         drop,
         aside: aside.into_iter().map(|i| (i, take.contains(&i))).collect(),
         draft_id: get("draft_id").parse().ok(),
         replying: get("replying").parse().ok(),
     };
-    (draft, files, fields)
+    Ok((draft, files, fields))
 }
 
 pub async fn send(State(app): St, headers: HeaderMap, form: Multipart) -> Response {
     guard!(app, headers);
-    let (draft, files, fields) = read_form(form).await;
+    let (draft, files, fields) = match read_form(form).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("Not sent: {e}. Go back to the message: it's still there.")).into_response(),
+    };
     let inbox = format!("/box/{}", app.mail.all_inboxes());
     let aside: Vec<i64> = draft.aside.iter().map(|&(id, _)| id).collect();
     if fields.contains_key("discard") {
@@ -3458,18 +3674,111 @@ pub async fn send(State(app): St, headers: HeaderMap, form: Multipart) -> Respon
         app.mail.forget_aside(&aside);
         return back(&inbox, Some("Discarded."), None);
     }
-    match deliver(&app, &draft, files).await {
+    // On its own: leaving the page while it goes doesn't stop it halfway.
+    let token = fields.get("token").cloned().unwrap_or_default();
+    tokio::spawn(async move { send_once(&app, draft, files, &token).await })
+        .await
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong while sending: look in Sent and Drafts.").into_response())
+}
+
+/// The messages being sent or just sent, by the page they were written in
+/// and what they say: whether each has gone, and from which account.
+static SENDING: std::sync::LazyLock<std::sync::Mutex<Vec<(u64, Option<String>)>>> = std::sync::LazyLock::new(Default::default);
+
+/// Marks a message as being sent; forgotten if it doesn't go.
+struct Sending(u64);
+
+impl Sending {
+    fn all() -> std::sync::MutexGuard<'static, Vec<(u64, Option<String>)>> {
+        SENDING.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Err: the account it already went from.
+    async fn start(key: u64) -> Result<Sending, String> {
+        loop {
+            {
+                let mut all = Self::all();
+                match all.iter().find(|(k, _)| *k == key) {
+                    None => {
+                        if all.len() >= 1000 {
+                            all.retain(|(_, gone)| gone.is_none());
+                        }
+                        all.push((key, None));
+                        return Ok(Sending(key));
+                    }
+                    Some((_, Some(name))) => return Err(name.clone()),
+                    Some((_, None)) => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    fn gone(&self, name: &str) {
+        if let Some(s) = Self::all().iter_mut().find(|(k, _)| *k == self.0) {
+            s.1 = Some(name.to_string());
+        }
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        Self::all().retain(|(k, gone)| *k != self.0 || gone.is_some());
+    }
+}
+
+/// Sends the message, once however many times Send was pressed on the page
+/// `token` it was written in. It's saved as a draft first: if it can't go,
+/// or valet stops meanwhile, it's in Drafts, its attachments with it.
+async fn send_once(app: &Arc<App>, draft: Draft, files: Files, token: &str) -> Response {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let inbox = format!("/box/{}", app.mail.all_inboxes());
+    let sent_from = |name: &str| back(&inbox, Some(&format!("Sent from {name}.")), None);
+    let mut h = DefaultHasher::new();
+    let files_sent: Vec<(&str, usize)> = files.iter().map(|(n, _, d)| (n.as_str(), d.len())).collect();
+    (token, &draft.from, &draft.to, &draft.cc, &draft.bcc, &draft.subject, &draft.html, files_sent).hash(&mut h);
+    let mark = if token.is_empty() {
+        None
+    } else {
+        match Sending::start(h.finish()).await {
+            Ok(m) => Some(m),
+            Err(name) => return sent_from(&name),
+        }
+    };
+    let (draft, files, unsaved) = match keep_draft(app, &draft, files.clone(), false).await {
+        Ok((id, aside)) => {
+            let aside = aside.into_iter().map(|i| (i, false)).collect();
+            (Draft { carry: Some(id), draft_id: Some(id), drop: vec![], aside, ..draft }, vec![], None)
+        }
+        Err(e) => {
+            tracing::warn!("a message sent isn't kept as a draft first: {e:#}");
+            let lost = !files.is_empty();
+            (draft, files, Some(lost))
+        }
+    };
+    let aside: Vec<i64> = draft.aside.iter().map(|&(id, _)| id).collect();
+    match deliver(app, &draft, files).await {
         Ok(name) => {
-            if let Some(r) = draft.replying.and_then(|r| locate(&app, r)) {
+            if let Some(m) = &mark {
+                m.gone(&name);
+            }
+            if let Some(r) = draft.replying.and_then(|r| locate(app, r)) {
                 let _ = app.mail.store(&[r.1.id], &StoreMode::Add, &["\\Answered".to_string()]);
             }
             if let Some(d) = draft.draft_id {
-                let _ = forget_draft(&app, d);
+                let _ = forget_draft(app, d);
             }
             app.mail.forget_aside(&aside);
-            back(&inbox, Some(&format!("Sent from {name}.")), None)
+            sent_from(&name)
         }
-        Err(e) => compose_view(&app, &draft, Some(&format!("Not sent: {e:#}"))),
+        Err(e) => {
+            let kept = match unsaved {
+                None => ". It's kept in Drafts.",
+                Some(true) => ". The files have to be attached again.",
+                Some(false) => "",
+            };
+            compose_view(app, &draft, Some(&format!("Not sent: {e:#}{kept}")))
+        }
     }
 }
 
@@ -3604,35 +3913,11 @@ pub async fn save_draft(State(app): St, headers: HeaderMap, form: Multipart) -> 
     if !super::authed(&app, &headers) {
         return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "logged out" }))).into_response();
     }
-    let (draft, files, _) = read_form(form).await;
-    let saved = async {
-        use anyhow::Context;
-        let acc = app.accounts().into_iter().find(|a| a.sends_now(&draft.from)).context("pick an address to send from")?;
-        let message = build(&app, &draft, files, true)?;
-        let folder = match app.mail.special_folder(&acc.id, "\\Drafts") {
-            Some(b) => b,
-            None => match app.mail.mailboxes().into_iter().find(|b| b.account.as_deref() == Some(acc.id.as_str()) && short_name(b) == "Drafts") {
-                Some(b) => b.id,
-                None => crate::folders::create(&app, &acc.id, None, "Drafts").await?,
-            },
-        };
-        let id = app.mail.append_row(folder, &message.formatted(), &["\\Draft".into(), "\\Seen".into()], crate::mailstore::now())?;
-        // What's unticked stays offered, though not in the draft: its bytes
-        // are set aside, as the draft they're in goes.
-        let mut aside: Vec<i64> = draft.aside.iter().filter(|(_, on)| !on).map(|&(id, _)| id).collect();
-        for (_, (name, ct, data)) in carry_files(&app, draft.carry).into_iter().filter(|(i, _)| draft.drop.contains(i)) {
-            aside.push(app.mail.set_aside(&name, &ct, &data)?);
-        }
-        if let Some(old) = draft.draft_id.filter(|&o| o != id) {
-            forget_draft(&app, old)?;
-        }
-        app.mail.waker(&acc.id).notify_one();
-        // Ticked again, they're in the draft now.
-        app.mail.forget_aside(&draft.aside.iter().filter(|(_, on)| *on).map(|&(id, _)| id).collect::<Vec<_>>());
-        anyhow::Ok((id, aside))
-    }
-    .await;
-    match saved {
+    let (draft, files, _) = match read_form(form).await {
+        Ok(f) => f,
+        Err(error) => return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": error }))).into_response(),
+    };
+    match keep_draft(&app, &draft, files, true).await {
         Ok((id, aside)) => {
             let aside: Vec<(i64, String)> = aside.into_iter().filter_map(|i| Some((i, app.mail.aside_name(i)?))).collect();
             axum::Json(serde_json::json!({ "draft": id, "attachments": carried(&app, Some(id)), "aside": aside })).into_response()
@@ -3641,19 +3926,59 @@ pub async fn save_draft(State(app): St, headers: HeaderMap, form: Multipart) -> 
     }
 }
 
+/// Keeps what's written in the From account's Drafts folder, in place of the
+/// draft kept before; its id, and the attachments set aside. `push`: send it
+/// to the provider now (not for one about to be sent).
+async fn keep_draft(app: &Arc<App>, draft: &Draft, files: Files, push: bool) -> anyhow::Result<(i64, Vec<i64>)> {
+    use anyhow::Context;
+    let acc = app.accounts().into_iter().find(|a| a.sends_now(&draft.from)).context("pick an address to send from")?;
+    let message = build(app, draft, files, true)?;
+    let folder = match app.mail.special_folder(&acc.id, "\\Drafts") {
+        Some(b) => b,
+        None => match app.mail.mailboxes().into_iter().find(|b| b.account.as_deref() == Some(acc.id.as_str()) && short_name(b) == "Drafts") {
+            Some(b) => b.id,
+            None => crate::folders::create(app, &acc.id, None, "Drafts").await?,
+        },
+    };
+    let id = app.mail.append_row(folder, &message.formatted(), &["\\Draft".into(), "\\Seen".into()], crate::mailstore::now())?;
+    // What's unticked stays offered, though not in the draft: its bytes
+    // are set aside, as the draft they're in goes.
+    let mut aside: Vec<i64> = draft.aside.iter().filter(|(_, on)| !on).map(|&(id, _)| id).collect();
+    for (_, (name, ct, data)) in carry_files(app, draft.carry).into_iter().filter(|(i, _)| draft.drop.contains(i)) {
+        aside.push(app.mail.set_aside(&name, &ct, &data)?);
+    }
+    if let Some(old) = draft.draft_id.filter(|&o| o != id) {
+        forget_draft(app, old)?;
+    }
+    if push {
+        app.mail.waker(&acc.id).notify_one();
+    }
+    // Ticked again, they're in the draft now.
+    app.mail.forget_aside(&draft.aside.iter().filter(|(_, on)| *on).map(|&(id, _)| id).collect::<Vec<_>>());
+    Ok((id, aside))
+}
+
 /// The message the form describes. A draft may have no recipient yet and
 /// keeps its Bcc.
 fn build(app: &App, d: &Draft, mut files: Files, draft: bool) -> anyhow::Result<lettre::Message> {
     use anyhow::Context;
-    use lettre::message::header::ContentType;
-    use lettre::message::{Attachment, Mailboxes, MultiPart};
-    let parse_list = |s: &str| -> anyhow::Result<Mailboxes> {
-        let s = s.trim().trim_end_matches(',');
-        if s.is_empty() { Ok(Mailboxes::new()) } else { s.parse::<Mailboxes>().map_err(|e| anyhow::anyhow!("{s}: {e}")) }
+    use lettre::message::header::{ContentType, HeaderName, HeaderValue};
+    use lettre::message::{Attachment, Mailboxes, MultiPart, SinglePart};
+    let mut unread = Vec::new();
+    let mut read = |s: &str, header: &'static str| match recipients(s) {
+        Err(_) if draft => {
+            // (Percent-encoded: a header is ASCII, and folded at spaces.)
+            unread.push((header, percent_encoding::utf8_percent_encode(s.trim(), percent_encoding::NON_ALPHANUMERIC).to_string()));
+            Ok(Mailboxes::new())
+        }
+        r => r,
     };
-    let (to, cc, bcc) = (parse_list(&d.to)?, parse_list(&d.cc)?, parse_list(&d.bcc)?);
+    let (to, cc, bcc) = (read(&d.to, AS_TYPED[0])?, read(&d.cc, AS_TYPED[1])?, read(&d.bcc, AS_TYPED[2])?);
     let from: lettre::message::Mailbox = d.from.parse().context("the From address")?;
     let mut b = lettre::Message::builder().from(from.clone()).subject(d.subject.clone()).date_now();
+    for (header, s) in unread {
+        b = b.raw_header(HeaderValue::new(HeaderName::new_from_ascii_str(header), s));
+    }
     for m in to.iter() {
         b = b.to(m.clone());
     }
@@ -3676,11 +4001,25 @@ fn build(app: &App, d: &Draft, mut files: Files, draft: bool) -> anyhow::Result<
     }
     let domain = d.from.rsplit_once('@').map(|(_, h)| h.to_string()).unwrap_or_else(|| "valet".into());
     b = b.message_id(Some(format!("<{}@{domain}>", uuid::Uuid::new_v4().simple())));
+    // From a page gone back to: the draft it knows was replaced since, and the
+    // attachments it lists with it. Not to go without them in silence.
+    anyhow::ensure!(d.listed == 0 || d.carry.is_some_and(|c| locate(app, c).is_some()), "this page is out of date, its attachments are in a newer draft: open it from Drafts");
     let mut all: Files = carry_files(app, d.carry).into_iter().filter(|(i, _)| !d.drop.contains(i)).map(|(_, f)| f).collect();
     all.extend(d.aside.iter().filter(|(_, on)| *on).filter_map(|&(id, _)| app.mail.aside(id)));
     all.append(&mut files);
-    let text = mail_parser::decoders::html::html_to_text(&d.html);
-    let body = MultiPart::alternative_plain_html(text.trim_end().to_string(), format!("<!doctype html><html><body>{}</body></html>", d.html));
+    let (html, images) = take_images(&d.html);
+    let text = mail_parser::decoders::html::html_to_text(&html).trim_end().to_string();
+    let html = format!("<!doctype html><html><body>{html}</body></html>");
+    let body = if images.is_empty() {
+        MultiPart::alternative_plain_html(text, html)
+    } else {
+        let mut shown = MultiPart::related().singlepart(SinglePart::html(html));
+        for (n, (id, ct, data)) in images.into_iter().enumerate() {
+            let name = format!("image{}.{}", n + 1, ct.rsplit('/').next().unwrap_or("png"));
+            shown = shown.singlepart(Attachment::new_inline_with_name(id, name).body(data, ContentType::parse(&ct)?));
+        }
+        MultiPart::alternative().singlepart(SinglePart::plain(text)).multipart(shown)
+    };
     let message = if all.is_empty() {
         b.multipart(body)?
     } else {
@@ -3703,7 +4042,7 @@ async fn deliver(app: &App, d: &Draft, files: Files) -> anyhow::Result<String> {
     let recipients: Vec<String> = message.envelope().to().iter().map(|a| a.to_string()).collect();
     let raw = crate::smtpd::strip_bcc(&message.formatted());
     crate::accounts::send(&acc, &app.mail, &d.from, &recipients, &raw).await?;
-    if !saves_sent(&acc)
+    if !acc.saves_sent()
         && let Some(sent) = app.mail.special_folder(&acc.id, "\\Sent")
     {
         app.mail.append(sent, &raw, &["\\Seen".to_string()], crate::mailstore::now())?;
@@ -3746,9 +4085,69 @@ mod tests {
     fn downloads_say_the_real_type() {
         let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/octet-stream; name=\"=?utf-8?q?Re=C3=A7u?=.pdf\"\r\nContent-Disposition: attachment\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b--\r\n";
         let m = parse(raw).unwrap();
-        let r = part_response(m.attachments().next().unwrap(), true);
+        let r = part_response(&m, m.attachments().next().unwrap(), true);
         assert_eq!(r.headers()[header::CONTENT_TYPE], "application/pdf");
         assert_eq!(r.headers()[header::CONTENT_DISPOSITION], "attachment; filename=\"Re_u.pdf\"; filename*=UTF-8''Re%C3%A7u%2Epdf");
+    }
+
+    #[test]
+    fn names_typed_read_back() {
+        let raw = b"From: a@b.fr\r\nTo: \"Dupont, Jean\" <j@x.fr>, \"Ann [DSI]: \\\"A\\\"\" <a@x.fr>, =?utf-8?q?Zo=C3=A9_D=2E?= <z@x.fr>, bob@z.fr\r\n\r\nx\r\n";
+        let m = parse(raw).unwrap();
+        let t = typed(m.to());
+        assert_eq!(t, r#""Dupont, Jean" <j@x.fr>, "Ann [DSI]: \"A\"" <a@x.fr>, Zoé D. <z@x.fr>, bob@z.fr"#);
+        let back = |s: &str| recipients(s).map(|l| l.iter().map(|m| (m.name.clone().unwrap_or_default(), m.email.to_string())).collect::<Vec<_>>());
+        let s = |n: &str, a: &str| (n.to_string(), a.to_string());
+        assert_eq!(back(&t).unwrap(), [s("Dupont, Jean", "j@x.fr"), s("Ann [DSI]: \"A\"", "a@x.fr"), s("Zoé D.", "z@x.fr"), s("", "bob@z.fr")]);
+        // As people type: semicolons, a last comma, brackets not quoted.
+        assert_eq!(back("a@x.fr; Jean (DSI) <j@x.fr>, ").unwrap(), [s("", "a@x.fr"), s("Jean (DSI)", "j@x.fr")]);
+        assert!(back("").unwrap().is_empty());
+        assert_eq!(back("a@x.fr, jean").unwrap_err().to_string(), "“jean” isn't an email address");
+        assert!(back("jean, Marie <m@x.fr>").is_err(), "nobody typed is left out in silence");
+    }
+
+    #[test]
+    fn photos_attached_are_listed() {
+        let with = |html: &str| format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n{html}\r\n--b\r\nContent-Type: image/jpeg; name=\"IMG.jpg\"\r\nContent-Disposition: attachment; filename=\"IMG.jpg\"\r\nContent-ID: <f_abc>\r\nContent-Transfer-Encoding: base64\r\n\r\n/9j/\r\n--b--\r\n");
+        let listed = |html: &str| {
+            let raw = with(html);
+            let m = parse(raw.as_bytes()).unwrap();
+            let cids = cids_shown(&m);
+            m.attachments().filter(|a| shown_attachment(a, &cids)).count()
+        };
+        assert_eq!(listed("<p>my photo</p>"), 1, "Gmail gives a photo attached a Content-ID, which its HTML doesn't show");
+        assert_eq!(listed("<img src=\"cid:F_abc\">"), 0);
+        // Forwarded, one shown stays in the text and isn't attached twice.
+        let raw = with("<p><img src=\"cid:f_abc\" onerror=\"x()\"></p>");
+        let m = parse(raw.as_bytes()).unwrap();
+        assert_eq!(editable_html(&m, false), "<p><img src=\"data:image/jpeg;base64,/9j/\"></p>");
+        assert_eq!(shown_images(&m, false), [0]);
+    }
+
+    #[test]
+    fn pasted_images_are_kept() {
+        let html = clean(r#"<p title="1 > 0">a<img alt="x > y" src="data:image/png;base64,iVBORw0="></p><a href="data:text/html,x">l</a><img src=" data:image/svg+xml;base64,AAAA"><img src="https://x/y.png">"#);
+        assert!(html.contains("data:image/png") && !html.contains("text/html") && !html.contains("svg"), "{html}");
+        let (out, images) = take_images(&html);
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].1.as_str(), images[0].2.as_slice()), ("image/png", &b"\x89PNG\r"[..]));
+        assert!(out.contains(&format!("src=\"cid:{}\"", images[0].0)) && !out.contains("data:") && out.contains("https://x/y.png"), "{out}");
+        let quoted = "<p>src=\"data:image/png;base64,AAAA\"</p>";
+        assert_eq!(take_images(quoted), (quoted.to_string(), vec![]), "written as text, it's text");
+    }
+
+    #[test]
+    fn a_message_goes_once() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let first = Sending::start(1).await.ok().unwrap();
+            let second = tokio::spawn(Sending::start(1));
+            tokio::task::yield_now().await;
+            first.gone("Me");
+            drop(first);
+            assert_eq!(second.await.unwrap().err().as_deref(), Some("Me"), "pressed twice, the second waits and says the same");
+            drop(Sending::start(2).await.ok().unwrap());
+            assert!(Sending::start(2).await.is_ok(), "one that couldn't go can be sent again");
+        });
     }
 
     #[test]
@@ -3813,7 +4212,7 @@ mod tests {
         let invite = b"From: o@x\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--b--\r\n";
         let m = parse(invite).unwrap();
         assert!(crate::invites::is_invitation(&m));
-        assert!(!m.attachments().any(|a| shown_attachment(a, has_html_body(&m)) && !crate::invites::is_calendar(a)), "its .ics isn't an attachment");
+        assert!(!m.attachments().any(|a| shown_attachment(a, &cids_shown(&m)) && !crate::invites::is_calendar(a)), "its .ics isn't an attachment");
         let reply = String::from_utf8_lossy(invite).replace("REQUEST", "REPLY");
         assert!(!crate::invites::is_invitation(&parse(reply.as_bytes()).unwrap()), "an answer isn't an invitation");
     }
