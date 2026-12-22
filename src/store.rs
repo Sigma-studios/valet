@@ -519,6 +519,15 @@ impl Store {
         if let Some(holder) = holder.filter(|h| h != name) {
             return Err(PutError::UidConflict(holder));
         }
+        // Moved from another calendar by an app (saved here, then deleted
+        // there): the pattern chosen for it comes along.
+        c.execute(
+            "INSERT OR IGNORE INTO choices (calendar, uid, pattern)
+             SELECT ?1, uid, pattern FROM choices WHERE uid = ?2 AND calendar != ?1
+               AND NOT EXISTS (SELECT 1 FROM objects WHERE calendar = ?1 AND uid = ?2) LIMIT 1",
+            [calendar, &uid],
+        )
+        .unwrap();
         let rules = Self::rules(&c, &patterns, calendar, &uid).unwrap();
         let rewritten = rules.apply(&mut cal) || strip_alarms;
         let data = if rewritten { cal.to_ics() } else { text.to_string() };
@@ -798,6 +807,26 @@ mod tests {
         let rev1 = s.calendar("work").unwrap().rev;
         assert!(s.delete_object("work", "e1.ics").unwrap());
         assert_eq!(s.changes("work", rev1).1, ["e1.ics"]);
+    }
+
+    #[test]
+    fn an_event_moved_by_an_app_keeps_its_pattern() {
+        let s = Store::memory();
+        s.create_calendar("a", "A", None).unwrap();
+        s.create_calendar("b", "B", None).unwrap();
+        s.save_pattern(None, "Loud", "loud", &[-5]).unwrap();
+        let p = s.patterns()[0].id;
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:m\r\nDTSTART:20261023T080000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        s.put_object("a", "m.ics", ics, false).unwrap();
+        s.set_choice("a", "m", Some(p)).unwrap();
+        s.put_object("b", "m.ics", ics, false).unwrap();
+        s.delete_object("a", "m.ics").unwrap();
+        assert_eq!(s.choice("b", "m"), Some(p));
+        assert!(s.object("b", "m.ics").unwrap().data.contains("-PT5M"));
+        // Set back to automatic, it stays so.
+        s.set_choice("b", "m", None).unwrap();
+        s.put_object("b", "m.ics", ics, false).unwrap();
+        assert_eq!(s.choice("b", "m"), None);
     }
 
     #[test]

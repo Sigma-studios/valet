@@ -76,6 +76,16 @@ pub fn import(store: &Store, calendar: &str, text: &str, fresh_alerts: bool, rep
         out.children.extend(needed.iter().filter_map(|tz| zones.get(tz).cloned()));
         out.children.extend(list);
         let existing = store.object_by_uid(calendar, &uid);
+        // Occurrences alone, of a series that is there: it keeps the others.
+        if let Some(mut had) = existing.as_ref().and_then(|o| ical::parse(&o.data).ok()?.pop())
+            && !crate::calendar::has_series(&out)
+            && crate::calendar::has_series(&had)
+        {
+            for ev in out.children.into_iter().filter(|c| c.name == "VEVENT") {
+                crate::calendar::set_occurrence(&mut had, ev);
+            }
+            out = had;
+        }
         let name = existing.map(|o| o.name).unwrap_or_else(|| name_for_uid(&uid));
         match store.put_object(calendar, &name, &out.to_ics(), fresh_alerts) {
             Ok(put) if put.created => report.created += 1,
@@ -119,5 +129,12 @@ BEGIN:VTODO\r\nUID:t\r\nSUMMARY:Task\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
         import(&store, "c", EXPORT, false, &mut again);
         assert_eq!((again.created, again.updated), (0, 2));
         assert!(store.object_by_uid("c", "weekly@google.com").unwrap().data.contains("TRIGGER:-PT30M"));
+
+        // A file with one changed occurrence: the series stays.
+        let one = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:weekly@google.com\r\nRECURRENCE-ID;TZID=Europe/Paris:20261019T090000\r\n\
+            DTSTART;TZID=Europe/Paris:20261020T090000\r\nSUMMARY:Weekly (Tuesday)\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        import(&store, "c", one, false, &mut again);
+        let data = store.object_by_uid("c", "weekly@google.com").unwrap().data;
+        assert!(again.errors.is_empty() && data.contains("FREQ=WEEKLY") && data.contains("(moved)") && data.contains("(Tuesday)"), "{data}");
     }
 }

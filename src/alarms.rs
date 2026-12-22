@@ -70,6 +70,10 @@ impl Rules<'_> {
     /// What applies to one VEVENT, and the pattern its alarms should follow
     /// (`None`: no alarms from valet; `Manual` leaves them alone).
     fn decide(&self, ev: &Component) -> (Source, Option<&Pattern>) {
+        // Called off: nothing to be told of (alarms set by hand stay).
+        if ev.value("STATUS").is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED")) {
+            return if self.has_manual(ev) { (Source::Manual, None) } else { (Source::Nothing, None) };
+        }
         if let Some(p) = self.tagged(ev.value("SUMMARY").unwrap_or("")) {
             return (Source::Tag(p.name.clone()), Some(p));
         }

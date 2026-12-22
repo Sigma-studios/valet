@@ -300,21 +300,34 @@ fn same_slot(x: Start, s: Start) -> bool {
     }
 }
 
+/// A repeat rule with its UNTIL in UTC, as the engine wants it: apps write
+/// the last day alone (all-day events do, by the book), or a time in the
+/// event's zone.
+fn in_utc(rule: &str, start: Start) -> String {
+    let parts = rule.split(';').map(str::trim).filter(|p| !p.is_empty()).map(|p| {
+        let Some((_, until)) = p.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("UNTIL")) else { return p.to_string() };
+        let day = until.get(..8).and_then(|d| NaiveDate::parse_from_str(d, "%Y%m%d").ok());
+        let time = NaiveDateTime::parse_from_str(until, "%Y%m%dT%H%M%S").ok();
+        match (start, day, time) {
+            (Start::Day(_), Some(d), _) if !until.ends_with('Z') => format!("UNTIL={}T000000Z", d.format("%Y%m%d")),
+            // The whole of that day, where the event is.
+            (Start::Time(t), Some(d), None) if until.len() == 8 => {
+                format!("UNTIL={}", stamp(local(t.timezone(), d.and_hms_opt(23, 59, 59).unwrap_or_default()).with_timezone(&Utc)))
+            }
+            (Start::Time(t), _, Some(u)) => format!("UNTIL={}", stamp(local(t.timezone(), u).with_timezone(&Utc))),
+            _ => p.to_string(),
+        }
+    });
+    parts.collect::<Vec<_>>().join(";")
+}
+
 /// Starts of a repeating event within [from, to): its first, its RRULEs
 /// and RDATEs, less its EXDATEs; its first only if a rule can't be read.
 fn occurrences(ev: &Component, start: Start, len: i64, from: i64, to: i64, tz: Tz) -> Vec<Start> {
     let dt = engine_time(start);
     let mut rules = Vec::new();
     for p in ev.props.iter().filter(|p| p.name == "RRULE") {
-        let mut value = p.value.clone();
-        // A date-only UNTIL on a timed event: the end of that day, in UTC.
-        if let (Start::Time(_), Some(i)) = (start, value.find("UNTIL=")) {
-            let until = &value[i + 6..];
-            let end = until.find(';').unwrap_or(until.len());
-            if end == 8 {
-                value.insert_str(i + 6 + 8, "T235959Z");
-            }
-        }
+        let value = in_utc(&p.value, start);
         match value.parse::<rrule::RRule<rrule::Unvalidated>>().ok().and_then(|r| r.validate(dt).ok()) {
             Some(r) => rules.push(r),
             None => return if overlaps(when(start), shifted(start, len), from, to, tz) { vec![start] } else { vec![] },
@@ -529,6 +542,17 @@ fn is_slot(ev: &Component, slot: Start) -> bool {
     ev.name == "VEVENT" && recurrence_id(ev).is_some_and(|r| same_slot(r, slot))
 }
 
+/// An occurrence's start as the series' own is written: parameters, value.
+fn written(slot: Start, master: &Component) -> (String, String) {
+    match slot {
+        Start::Day(d) => (";VALUE=DATE".to_string(), d.format("%Y%m%d").to_string()),
+        Start::Time(t) => match master.prop("DTSTART") {
+            Some(p) if !p.value.trim().ends_with('Z') => (p.params.clone(), t.format("%Y%m%dT%H%M%S").to_string()),
+            _ => (String::new(), stamp(t.with_timezone(&Utc))),
+        },
+    }
+}
+
 /// Takes one occurrence off the series in `cal` (`organizer`: they called it
 /// off, not me); the others stay. False when it has no such occurrence.
 pub fn skip(cal: &mut Component, w: When, organizer: bool) -> bool {
@@ -543,14 +567,7 @@ pub fn skip(cal: &mut Component, w: When, organizer: bool) -> bool {
     let event = own.map(|n| cal.children.remove(n)).or(before.and_then(|b| b.event));
     let Some(i) = series_index(cal) else { return false };
     let m = &mut cal.children[i];
-    let dtstart = m.prop("DTSTART").cloned();
-    let (params, value) = match slot {
-        Start::Day(d) => (";VALUE=DATE".to_string(), d.format("%Y%m%d").to_string()),
-        Start::Time(t) => match dtstart {
-            Some(p) if !p.value.trim().ends_with('Z') => (p.params, t.format("%Y%m%dT%H%M%S").to_string()),
-            _ => (String::new(), stamp(t.with_timezone(&Utc))),
-        },
-    };
+    let (params, value) = written(slot, m);
     m.props.retain(|p| p.name != SKIPPED || !read_skipped(p).is_some_and(|s| same_slot(s.slot, slot)));
     drop_exdate(m, slot);
     m.props.push(Property { name: "EXDATE".into(), params: params.clone(), value: value.clone() });
@@ -841,10 +858,13 @@ pub fn age(ev: &Component, start: When) -> Option<i64> {
 pub fn rings(o: &Object, tags: &[String], from: i64, to: i64, tz: Tz) -> Vec<Ring> {
     let Ok(cals) = ical::parse(&o.data) else { return vec![] };
     let Some(cal) = cals.first() else { return vec![] };
-    // Alerts go off up to a few weeks before or after the start.
-    let reach = 30 * 86400;
+    // How long before or after the start its alerts go off, at most (and a
+    // day: all-day events start with the phone's day).
+    let offsets = cal.children.iter().flat_map(|e| e.children.iter()).filter(|c| c.name == "VALARM").filter_map(|a| ical::parse_duration(a.value("TRIGGER")?));
+    let reach = offsets.map(i64::abs).max().unwrap_or(0) + 86400;
     let mut out = Vec::new();
-    for occ in occurrences_in(cal, from - reach, to + reach, tz) {
+    // Called off, it doesn't ring.
+    for occ in occurrences_in(cal, from - reach, to + reach, tz).into_iter().filter(|o| !o.cancelled) {
         let (start, e) = (occ.start, occ.event);
         let base = instant(start, tz);
         for a in e.children.iter().filter(|c| c.name == "VALARM") {
@@ -1166,7 +1186,7 @@ pub fn write(existing: Option<&str>, e: &Edit) -> Result<(String, String)> {
     set_text(ev, "LOCATION", &e.location);
     set_text(ev, "DESCRIPTION", &e.notes);
     ev.props.retain(|p| p.name != "DURATION");
-    let before = (Repeat::of(ev), series_start(ev).map(when));
+    let before = (Repeat::of(ev), series_start(ev));
     let repeat = match e.repeat {
         Repeat::Custom if Repeat::of(ev) == Repeat::Custom => Repeat::Custom,
         Repeat::Custom => bail!("pick how it repeats"),
@@ -1186,10 +1206,14 @@ pub fn write(existing: Option<&str>, e: &Edit) -> Result<(String, String)> {
         set(ev, "DTSTART", &params, &e.start.format("%Y%m%dT%H%M%S").to_string());
         set(ev, "DTEND", &params, &e.end.format("%Y%m%dT%H%M%S").to_string());
     }
-    if repeat != Repeat::Custom {
-        // The occurrences taken off it stay so while it falls on them.
-        let same = before == (repeat, series_start(ev).map(when));
-        ev.props.retain(|p| p.name != "RRULE" && p.name != "RDATE" && (same || (p.name != "EXDATE" && p.name != SKIPPED)));
+    let after = series_start(ev);
+    if repeat == Repeat::Custom {
+        // On Mondays, moved to a Tuesday: on Tuesdays.
+        if let (Some(a), Some(b)) = (before.1, after) {
+            ev.props.iter_mut().filter(|p| p.name == "RRULE").for_each(|p| p.value = follow(&p.value, day_of(a), day_of(b)));
+        }
+    } else {
+        ev.props.retain(|p| p.name != "RRULE" && p.name != "RDATE");
         if let Some(rule) = repeat.rule() {
             ev.push("RRULE", rule);
         }
@@ -1200,7 +1224,118 @@ pub fn write(existing: Option<&str>, e: &Edit) -> Result<(String, String)> {
     }
     set(ev, "DTSTAMP", "", &stamp(now));
     set(ev, "LAST-MODIFIED", "", &stamp(now));
+    if let (Some(a), Some(b)) = (before.1, after)
+        && (before.0, when(a)) != (repeat, when(b))
+    {
+        shift_occurrences(&mut cal, i, a, b);
+    }
     Ok((uid, cal.to_ics()))
+}
+
+fn day_of(s: Start) -> NaiveDate {
+    match s {
+        Start::Day(d) => d,
+        Start::Time(t) => t.date_naive(),
+    }
+}
+
+/// A repeat rule naming the day its series starts on (`BYDAY=MO`, `2MO`,
+/// `BYMONTHDAY=5`, `BYMONTH=10`), once that start moves from `a` to `b`.
+fn follow(rule: &str, a: NaiveDate, b: NaiveDate) -> String {
+    let code = |d: NaiveDate| WEEKDAYS[d.weekday().num_days_from_monday() as usize].0;
+    let nth = |d: NaiveDate| (d.day0() / 7 + 1).to_string();
+    let last = |d: NaiveDate| (d + Duration::days(7)).month() != d.month();
+    let parts = rule.split(';').map(|p| {
+        let Some((k, v)) = p.split_once('=') else { return p.to_string() };
+        let v = v.to_ascii_uppercase();
+        let new = match k.to_ascii_uppercase().as_str() {
+            // One of several days (Mondays and Wednesdays): that one moves.
+            "BYDAY" if v.split(',').any(|d| d == code(a)) => {
+                let mut days: Vec<&str> = v.split(',').map(|d| if d == code(a) { code(b) } else { d }).collect();
+                days.dedup();
+                days.join(",")
+            }
+            "BYDAY" if v == format!("-1{}", code(a)) => if last(b) { format!("-1{}", code(b)) } else { format!("{}{}", nth(b), code(b)) },
+            "BYDAY" if v == format!("{}{}", nth(a), code(a)) || v == format!("+{}{}", nth(a), code(a)) => format!("{}{}", nth(b), code(b)),
+            "BYMONTHDAY" if v == a.day().to_string() => b.day().to_string(),
+            "BYMONTH" if v == a.month().to_string() => b.month().to_string(),
+            _ => return p.to_string(),
+        };
+        format!("{k}={new}")
+    });
+    parts.collect::<Vec<_>>().join(";")
+}
+
+/// Once the series (VEVENT `i` of `cal`) starts at `b` instead of `a`, or
+/// repeats otherwise: what was said of single occurrences (deleted, skipped,
+/// moved) follows them, and goes with those there are no more.
+fn shift_occurrences(cal: &mut Component, i: usize, a: Start, b: Start) {
+    let clock = |s: Start| match (s, b) {
+        (Start::Day(d), _) => d.and_time(NaiveTime::MIN),
+        (Start::Time(t), Start::Time(to)) => t.with_timezone(&to.timezone()).naive_local(),
+        (Start::Time(t), Start::Day(_)) => t.naive_local(),
+    };
+    let by = clock(b) - clock(a);
+    let moved = |s: Start| match b {
+        Start::Day(_) => Start::Day((clock(s) + by).date()),
+        Start::Time(t) => Start::Time(local(t.timezone(), clock(s) + by)),
+    };
+    let master = cal.children[i].clone();
+    let bare = {
+        let mut m = master.clone();
+        m.props.retain(|p| p.name != "EXDATE" && p.name != SKIPPED);
+        m
+    };
+    let repeats = bare.prop("RRULE").is_some() || bare.prop("RDATE").is_some();
+    let stays = |s: Start| repeats && falls_on(&bare, s, false);
+    let len = length(&bare, b);
+    // An occurrence's own VEVENT: its place in the series, and its times
+    // when only something else of it was changed.
+    let along = |ev: &Component| -> Option<Component> {
+        let old = recurrence_id(ev)?;
+        let new = moved(old);
+        if !stays(new) {
+            return None;
+        }
+        let mut ev = ev.clone();
+        let own = series_start(&ev);
+        let (params, value) = written(new, &bare);
+        set(&mut ev, "RECURRENCE-ID", &params, &value);
+        if own.is_some_and(|s| same_slot(s, old)) {
+            set(&mut ev, "DTSTART", &params, &value);
+            ev.props.retain(|p| p.name != "DURATION");
+            let end = match new {
+                Start::Day(d) => Start::Day(d + Duration::days(len)),
+                Start::Time(t) => Start::Time(t + Duration::seconds(len)),
+            };
+            let (params, value) = written(end, &bare);
+            set(&mut ev, "DTEND", &params, &value);
+        }
+        Some(ev)
+    };
+    let mut m = bare.clone();
+    let skips = all_skipped(&master);
+    for s in dates(&master, "EXDATE").into_iter().filter(|s| !skips.iter().any(|k| same_slot(k.slot, *s))) {
+        let new = moved(s);
+        if stays(new) {
+            let (params, value) = written(new, &bare);
+            m.props.push(Property { name: "EXDATE".into(), params, value });
+        }
+    }
+    cal.children[i] = m;
+    let mut n = 0;
+    let others = std::mem::take(&mut cal.children);
+    cal.children = others
+        .into_iter()
+        .filter_map(|c| {
+            n += 1;
+            if n - 1 == i || c.name != "VEVENT" || recurrence_id(&c).is_none() { Some(c) } else { along(&c) }
+        })
+        .collect();
+    for s in skips {
+        cal.children.extend(s.event.as_ref().and_then(along));
+        skip(cal, when(moved(s.slot)), s.organizer);
+    }
 }
 
 #[cfg(test)]
@@ -1521,5 +1656,70 @@ mod tests {
         let day = ev("SUMMARY:Exam\nDTSTART;VALUE=DATE:20261112\nBEGIN:VALARM\nTRIGGER:PT7H\nX-VALET:wake\nEND:VALARM");
         let r = rings(&day, &["wake".into()], at("2026-11-11T00:00:00Z"), at("2026-11-13T00:00:00Z"), Tz::Europe__Paris);
         assert_eq!(r[0].at, at("2026-11-12T06:00:00Z"), "7:00 in Paris");
+    }
+
+
+    #[test]
+    fn repeats_until_a_last_day_however_it_is_written() {
+        let count = |b: &str| instances(&ev(b), at("2026-10-01T00:00:00Z"), at("2027-01-01T00:00:00Z"), &[]).len();
+        for until in ["20261201", "20261201T000000", "20261201T100000Z"] {
+            assert_eq!(count(&format!("DTSTART;VALUE=DATE:20261005\nRRULE:FREQ=WEEKLY;UNTIL={until}")), 9, "all day, until {until}");
+        }
+        // Monday 30 November is the last, at 10:00 in Paris.
+        for (until, n) in [("20261130", 9), ("20261130T100000", 9), ("20261130T095959", 8), ("20261130T090000Z", 9), ("20261130T085959Z", 8)] {
+            assert_eq!(count(&format!("DTSTART;TZID=Europe/Paris:20261005T100000\nRRULE:FREQ=WEEKLY;UNTIL={until}")), n, "until {until}");
+        }
+        assert_eq!(count("DTSTART;TZID=Europe/Paris:20261005T100000\nRRULE:FREQ=WEEKLY; BYDAY=MO"), 13);
+    }
+
+    #[test]
+    fn called_off_events_dont_ring_and_early_alerts_do() {
+        let ring = |b: &str| rings(&ev(&format!("{b}\nX-VALET:x\nEND:VALARM")), &["x".into()], at("2026-10-01T00:00:00Z"), at("2026-10-09T00:00:00Z"), PARIS).len();
+        assert_eq!(ring("DTSTART:20261005T080000Z\nBEGIN:VALARM\nTRIGGER:-PT5M"), 1);
+        assert_eq!(ring("DTSTART:20261005T080000Z\nSTATUS:CANCELLED\nBEGIN:VALARM\nTRIGGER:-PT5M"), 0);
+        assert_eq!(ring("DTSTART:20261116T080000Z\nBEGIN:VALARM\nTRIGGER:-P42D"), 1, "six weeks before");
+    }
+
+    #[test]
+    fn moving_a_series_takes_its_exceptions_along() {
+        // Mondays at 10: the 12th moved to the 13th, the 19th deleted, the
+        // 26th skipped, 2 November renamed.
+        let series = |by: &str| {
+            let own = |rid: &str, start: &str, title: &str| format!(
+                "BEGIN:VEVENT\nUID:u\nSUMMARY:{title}\nRECURRENCE-ID;TZID=Europe/Paris:{rid}T100000\nDTSTART;TZID=Europe/Paris:{start}T100000\nDTEND;TZID=Europe/Paris:{start}T110000\nEND:VEVENT\n"
+            );
+            let text = format!(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u\nSUMMARY:a\nDTSTART;TZID=Europe/Paris:20261005T100000\nDTEND;TZID=Europe/Paris:20261005T110000\nRRULE:FREQ=WEEKLY{by}\n\
+                 EXDATE;TZID=Europe/Paris:20261019T100000\nEND:VEVENT\n{}{}END:VCALENDAR\n",
+                own("20261012", "20261013", "a"),
+                own("20261102", "20261102", "special")
+            );
+            let mut cal = ical::parse(&text).unwrap().remove(0);
+            assert!(skip(&mut cal, When::At(at("2026-10-26T09:00:00Z")), false));
+            cal.to_ics()
+        };
+        let show = |v: Vec<Instance>| -> Vec<String> {
+            v.iter().map(|i| format!("{} {}", DateTime::from_timestamp(i.start.secs(), 0).unwrap().with_timezone(&PARIS).format("%a %-d %H"), i.title)).collect()
+        };
+        let (from, to) = (at("2026-10-01T00:00:00Z"), at("2026-11-08T00:00:00Z"));
+        let edit = |by: &str, start: &str, repeat: Repeat| {
+            let start: NaiveDateTime = start.parse().unwrap();
+            let e = Edit { title: "a".into(), location: String::new(), notes: String::new(), all_day: false, start, end: start + Duration::hours(1), tz: PARIS, repeat };
+            let o = object(&write(Some(&series(by)), &e).unwrap().1);
+            (show(instances(&o, from, to, &[])), show(skipped(&o, from, to, &[])))
+        };
+        for (by, repeat) in [("", Repeat::Weekly), (";BYDAY=MO", Repeat::Custom), (";UNTIL=20270101T000000Z", Repeat::Custom)] {
+            assert_eq!(edit(by, "2026-10-05T10:00:00", repeat).0, ["Mon 5 10 a", "Tue 13 10 a", "Mon 2 10 special"], "same times {by}");
+            assert_eq!(edit(by, "2026-10-05T15:00:00", repeat), (vec!["Mon 5 15 a".into(), "Tue 13 10 a".into(), "Mon 2 15 special".into()], vec!["Mon 26 15 a".into()]), "later {by}");
+            assert_eq!(edit(by, "2026-10-07T10:00:00", repeat), (vec!["Wed 7 10 a".into(), "Tue 13 10 a".into(), "Wed 4 10 special".into()], vec!["Wed 28 10 a".into()]), "on Wednesdays {by}");
+        }
+        assert_eq!(edit("", "2026-10-05T10:00:00", Repeat::None), (vec!["Mon 5 10 a".into()], vec![]), "once");
+        assert_eq!(edit("", "2026-10-05T10:00:00", Repeat::Monthly).0, ["Mon 5 10 a", "Thu 5 10 a"], "no more in it");
+
+        let day = |s: &str| s.parse::<NaiveDate>().unwrap();
+        assert_eq!(follow("FREQ=WEEKLY;BYDAY=MO,WE", day("2026-10-05"), day("2026-10-06")), "FREQ=WEEKLY;BYDAY=TU,WE");
+        assert_eq!(follow("FREQ=MONTHLY;BYDAY=1MO", day("2026-10-05"), day("2026-10-13")), "FREQ=MONTHLY;BYDAY=2TU");
+        assert_eq!(follow("FREQ=MONTHLY;BYDAY=-1FR", day("2026-10-30"), day("2026-10-29")), "FREQ=MONTHLY;BYDAY=-1TH");
+        assert_eq!(follow("FREQ=MONTHLY;BYMONTHDAY=5", day("2026-10-05"), day("2026-10-06")), "FREQ=MONTHLY;BYMONTHDAY=6");
     }
 }
