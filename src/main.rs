@@ -257,7 +257,10 @@ async fn main() -> Result<()> {
     tokio::spawn(smtpd::serve(app.clone(), smtp));
     sync::start(app.clone());
     let finding = app.clone();
-    tokio::task::spawn_blocking(move || invites::find_mails(&finding));
+    tokio::task::spawn_blocking(move || {
+        invites::find_mails(&finding);
+        invites::mend_series(&finding);
+    });
     web::watch_storage(app.clone());
     let compacting = app.clone();
     tokio::task::spawn_blocking(move || {

@@ -23,11 +23,25 @@ pub enum When {
 
 impl When {
     /// Unix seconds; a day counts from its midnight UTC.
-    fn secs(self) -> i64 {
+    pub fn secs(self) -> i64 {
         match self {
             When::Day(d) => d.and_time(NaiveTime::MIN).and_utc().timestamp(),
             When::At(t) => t,
         }
+    }
+
+    /// How an occurrence is named to the page and in the invitations' rows:
+    /// `2026-12-07`, or Unix seconds.
+    pub fn key(self) -> String {
+        match self {
+            When::Day(d) => d.format("%Y-%m-%d").to_string(),
+            When::At(t) => t.to_string(),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<When> {
+        let key = key.trim();
+        key.parse().map(When::At).ok().or_else(|| NaiveDate::parse_from_str(key, "%Y-%m-%d").map(When::Day).ok())
     }
 }
 
@@ -47,6 +61,13 @@ pub struct Instance {
     pub start: When,
     pub end: When,
     pub repeats: bool,
+    /// The start it has in its series (its RECURRENCE-ID), for any
+    /// occurrence of one, to find what was said of it alone.
+    #[serde(skip)]
+    pub slot: Option<When>,
+    /// The same when the series is there too, so it can be skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<When>,
     /// A birthday's: the age it is, when its year is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub age: Option<i64>,
@@ -62,7 +83,9 @@ pub struct Instance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mail: Option<i64>,
     /// An invitation whose event is in no calendar, and why: `declined`,
-    /// `ignored` or `deleted`. Drawn only when asked, to see what came.
+    /// `ignored` or `deleted`; or an occurrence taken off its series:
+    /// `skipped`, or `called-off` by the organizer. Drawn only when asked,
+    /// to see what came.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<&'static str>,
     /// The alert pattern it follows, for its badge.
@@ -204,6 +227,16 @@ fn when(s: Start) -> When {
     match s {
         Start::Day(d) => When::Day(d),
         Start::Time(t) => When::At(t.timestamp()),
+    }
+}
+
+/// An occurrence's name (`When::key`) as a start in the terms of its
+/// series', which starts `like`.
+fn slot_of(w: When, like: Start) -> Start {
+    match (w, like) {
+        (When::Day(d), _) => Start::Day(d),
+        (When::At(t), Start::Time(l)) => Start::Time(l.timezone().timestamp_opt(t, 0).single().unwrap_or(l)),
+        (When::At(t), Start::Day(d)) => Start::Day(DateTime::<Utc>::from_timestamp(t, 0).map_or(d, |x| x.with_timezone(&default_zone()).date_naive())),
     }
 }
 
@@ -414,6 +447,225 @@ pub fn occurrences_in(cal: &Component, from: i64, to: i64, tz: Tz) -> Vec<Occurr
     out
 }
 
+/// On a series, one line per occurrence taken off it: skipped here, or
+/// called off by its organizer (`X-BY=ORGANIZER`). Its start there, then, if
+/// it had been moved or changed, that VEVENT, to put it back as it was. The
+/// occurrence is an EXDATE too, so no app shows it or rings for it; an app
+/// that drops this line only loses the trace of it.
+const SKIPPED: &str = "X-VALET-SKIPPED";
+
+struct Skipped {
+    slot: Start,
+    organizer: bool,
+    /// The VEVENT it had of its own.
+    event: Option<Component>,
+}
+
+fn read_skipped(p: &Property) -> Option<Skipped> {
+    let text = unescape(&p.value);
+    let (slot, event) = text.split_once('\n').map_or((text.as_str(), None), |(s, e)| (s, Some(e)));
+    Some(Skipped {
+        slot: parse_value(p, slot)?,
+        organizer: p.param("X-BY").is_some_and(|b| b.eq_ignore_ascii_case("ORGANIZER")),
+        event: event.and_then(|e| ical::parse(e).ok()?.pop()),
+    })
+}
+
+fn all_skipped(master: &Component) -> Vec<Skipped> {
+    master.props.iter().filter(|p| p.name == SKIPPED).filter_map(read_skipped).collect()
+}
+
+fn recurrence_id(ev: &Component) -> Option<Start> {
+    ev.prop("RECURRENCE-ID").and_then(|p| parse_value(p, &p.value))
+}
+
+/// The occurrence a VEVENT moves or changes, if it is one's own.
+pub fn occurrence_of(ev: &Component) -> Option<When> {
+    recurrence_id(ev).map(when)
+}
+
+fn series_index(cal: &Component) -> Option<usize> {
+    cal.children.iter().position(|c| c.name == "VEVENT" && c.prop("RECURRENCE-ID").is_none())
+}
+
+/// Whether the event itself is there, not just occurrences of it.
+pub fn has_series(cal: &Component) -> bool {
+    series_index(cal).is_some()
+}
+
+fn series_start(master: &Component) -> Option<Start> {
+    master.prop("DTSTART").and_then(|p| parse_value(p, &p.value))
+}
+
+/// Whether the series' rule has occurrence `slot`; its EXDATEs count only
+/// with `excluding`.
+fn falls_on(master: &Component, slot: Start, excluding: bool) -> bool {
+    let Some(start) = series_start(master) else { return false };
+    let mut m = master.clone();
+    if !excluding {
+        m.props.retain(|p| p.name != "EXDATE");
+    }
+    let from = instant(when(slot), default_zone());
+    // A day's slot on a timed series is anywhere in that day.
+    let to = from + if matches!(slot, Start::Day(_)) { 86400 } else { 1 };
+    occurrences(&m, start, length(&m, start), from, to, default_zone()).iter().any(|s| same_slot(slot, *s))
+}
+
+/// Whether the series in `cal` has occurrence `w`, called off or not.
+pub fn has_occurrence(cal: &Component, w: When) -> bool {
+    series_index(cal).map(|i| &cal.children[i]).is_some_and(|m| series_start(m).is_some_and(|s| falls_on(m, slot_of(w, s), false)))
+}
+
+/// Takes `slot` out of the EXDATEs (lists, several times).
+fn drop_exdate(master: &mut Component, slot: Start) {
+    for p in master.props.iter_mut().filter(|p| p.name == "EXDATE") {
+        let kept: Vec<&str> = p.value.split(',').filter(|v| !parse_value(p, v).is_some_and(|x| same_slot(x, slot))).collect();
+        p.value = kept.join(",");
+    }
+    master.props.retain(|p| p.name != "EXDATE" || !p.value.is_empty());
+}
+
+fn is_slot(ev: &Component, slot: Start) -> bool {
+    ev.name == "VEVENT" && recurrence_id(ev).is_some_and(|r| same_slot(r, slot))
+}
+
+/// Takes one occurrence off the series in `cal` (`organizer`: they called it
+/// off, not me); the others stay. False when it has no such occurrence.
+pub fn skip(cal: &mut Component, w: When, organizer: bool) -> bool {
+    let Some(i) = series_index(cal) else { return false };
+    let Some(start) = series_start(&cal.children[i]) else { return false };
+    let slot = slot_of(w, start);
+    let own = cal.children.iter().position(|e| is_slot(e, slot));
+    let before = all_skipped(&cal.children[i]).into_iter().find(|s| same_slot(s.slot, slot));
+    if own.is_none() && before.is_none() && !falls_on(&cal.children[i], slot, true) {
+        return false;
+    }
+    let event = own.map(|n| cal.children.remove(n)).or(before.and_then(|b| b.event));
+    let Some(i) = series_index(cal) else { return false };
+    let m = &mut cal.children[i];
+    let dtstart = m.prop("DTSTART").cloned();
+    let (params, value) = match slot {
+        Start::Day(d) => (";VALUE=DATE".to_string(), d.format("%Y%m%d").to_string()),
+        Start::Time(t) => match dtstart {
+            Some(p) if !p.value.trim().ends_with('Z') => (p.params, t.format("%Y%m%dT%H%M%S").to_string()),
+            _ => (String::new(), stamp(t.with_timezone(&Utc))),
+        },
+    };
+    m.props.retain(|p| p.name != SKIPPED || !read_skipped(p).is_some_and(|s| same_slot(s.slot, slot)));
+    drop_exdate(m, slot);
+    m.props.push(Property { name: "EXDATE".into(), params: params.clone(), value: value.clone() });
+    let text = event.map_or(value.clone(), |e| format!("{value}\n{}", e.to_ics().replace("\r\n", "\n")));
+    let by = if organizer { ";X-BY=ORGANIZER" } else { "" };
+    m.props.push(Property { name: SKIPPED.into(), params: format!("{by}{params}"), value: escape(&text) });
+    set(m, "LAST-MODIFIED", "", &stamp(Utc::now()));
+    true
+}
+
+/// Puts back an occurrence `skip` took off, moved or changed as it was.
+/// False when it isn't off.
+pub fn unskip(cal: &mut Component, w: When) -> bool {
+    let Some(i) = series_index(cal) else { return false };
+    let m = &mut cal.children[i];
+    let Some(start) = series_start(m) else { return false };
+    let slot = slot_of(w, start);
+    let Some(was) = all_skipped(m).into_iter().find(|s| same_slot(s.slot, slot)) else { return false };
+    m.props.retain(|p| p.name != SKIPPED || !read_skipped(p).is_some_and(|s| same_slot(s.slot, slot)));
+    drop_exdate(m, slot);
+    set(m, "LAST-MODIFIED", "", &stamp(Utc::now()));
+    cal.children.extend(was.event);
+    true
+}
+
+/// Puts an occurrence's own VEVENT, moved or changed by its organizer, in
+/// the event `cal`, whose other occurrences stay. One skipped here stays so.
+pub fn set_occurrence(cal: &mut Component, ev: Component) {
+    let Some(w) = occurrence_of(&ev) else { return };
+    let start = series_index(cal).and_then(|i| series_start(&cal.children[i]));
+    let slot = start.map_or_else(|| recurrence_id(&ev), |s| Some(slot_of(w, s)));
+    let Some(slot) = slot else { return };
+    let mine = series_index(cal).is_some_and(|i| all_skipped(&cal.children[i]).iter().any(|s| !s.organizer && same_slot(s.slot, slot)));
+    unskip(cal, w);
+    if let Some(i) = series_index(cal) {
+        drop_exdate(&mut cal.children[i], slot);
+    }
+    cal.children.retain(|e| !is_slot(e, slot));
+    cal.children.push(ev);
+    if mine {
+        skip(cal, w, false);
+    }
+}
+
+/// Brings what `old` says of single occurrences (moved, changed, taken off)
+/// to `new`, a later version of its series, unless `new` says otherwise or
+/// no longer has them.
+pub fn keep_occurrences(old: &Component, new: &mut Component) {
+    let (master, moved) = events(old);
+    if master.is_some_and(is_cancelled) {
+        return;
+    }
+    for ev in moved {
+        let Some(w) = occurrence_of(ev) else { continue };
+        let said = new.children.iter().any(|e| recurrence_id(ev).is_some_and(|r| is_slot(e, r)));
+        if !said && series_index(new).is_some_and(|i| recurrence_id(ev).is_some_and(|r| falls_on(&new.children[i], r, true))) {
+            new.children.push(ev.clone());
+        } else if !said {
+            tracing::debug!("occurrence {} is no longer in its series", w.key());
+        }
+    }
+    for s in master.map(all_skipped).unwrap_or_default() {
+        // Its own version comes back first, to be kept with it.
+        if series_index(new).is_some_and(|i| falls_on(&new.children[i], s.slot, true)) {
+            if let Some(ev) = s.event.filter(|_| !new.children.iter().any(|e| is_slot(e, s.slot))) {
+                new.children.push(ev);
+            }
+            skip(new, when(s.slot), s.organizer);
+        }
+    }
+}
+
+/// The occurrences taken off a series (skipped, or called off by its
+/// organizer) that overlap [from, to), as they would have been.
+pub fn skipped(o: &Object, from: i64, to: i64, me: &[String]) -> Vec<Instance> {
+    if !o.data.contains(SKIPPED) {
+        return vec![];
+    }
+    let Ok(cals) = ical::parse(&o.data) else { return vec![] };
+    let Some(master) = cals.first().and_then(|c| events(c).0) else { return vec![] };
+    let excluded = dates(master, "EXDATE");
+    let mut out = Vec::new();
+    for s in all_skipped(master) {
+        // An app put it back.
+        if !excluded.iter().any(|x| same_slot(*x, s.slot)) {
+            continue;
+        }
+        let event = s.event.as_ref().unwrap_or(master);
+        // As long as the event it comes from, which starts where it says.
+        let Some(own) = series_start(event) else { continue };
+        let start = if s.event.is_some() { own } else { s.slot };
+        let (a, b) = (when(start), shifted(start, length(event, own)));
+        if overlaps(a, b, from, to, default_zone()) {
+            let occ = Occurrence { start: a, end: b, event, master: Some(master), recurrence_id: Some(when(s.slot)), cancelled: s.organizer };
+            let mut i = instance(o, &occ, me);
+            i.unanswered = false;
+            i.refused = Some(if s.organizer { "called-off" } else { "skipped" });
+            out.push(i);
+        }
+    }
+    out.sort_by_key(|i| i.start.secs());
+    out
+}
+
+/// The first time an event still happens from `from` on (its end counts),
+/// up to two years or so ahead.
+pub fn next(ics: &str, from: i64) -> Option<When> {
+    let cals = ical::parse(ics).ok()?;
+    let cal = cals.first()?;
+    let start = first_start(ics).map_or(from, |w| w.secs().max(from));
+    [(start - 86400, start + 62 * 86400), (start + 62 * 86400, start + 800 * 86400)]
+        .into_iter()
+        .find_map(|(a, b)| occurrences_in(cal, a.max(from), b, default_zone()).into_iter().find(|o| !o.cancelled).map(|o| o.start))
+}
+
 /// The occurrences of an event that overlap [from, to) (Unix seconds); `me`,
 /// my addresses, tells the invitations I haven't answered.
 pub fn instances(o: &Object, from: i64, to: i64, me: &[String]) -> Vec<Instance> {
@@ -440,38 +692,48 @@ fn unanswered(ev: &Component, master: Option<&Component>, me: &[String]) -> bool
 fn instances_where(o: &Object, from: i64, to: i64, me: &[String], keep: impl Fn(&dyn Fn(&str) -> Option<String>) -> bool) -> Vec<Instance> {
     let Ok(cals) = ical::parse(&o.data) else { return vec![] };
     let Some(cal) = cals.first() else { return vec![] };
-    let value = |occ: &Occurrence, name: &str| occ.event.value(name).or_else(|| occ.master.and_then(|m| m.value(name))).map(unescape);
-    let text = |occ: &Occurrence, name: &str| value(occ, name).unwrap_or_default();
-    // Every value of a property (CONFERENCE comes in several), as `value`.
-    let all = |occ: &Occurrence, name: &str| {
-        let of = |c: &Component| c.props.iter().filter(|p| p.name == name).map(|p| unescape(&p.value)).collect::<Vec<_>>();
-        Some(of(occ.event)).filter(|v| !v.is_empty()).or_else(|| occ.master.map(of)).unwrap_or_default()
-    };
     occurrences_in(cal, from, to, default_zone())
         .into_iter()
         .filter(|occ| keep(&|name| value(occ, name)))
-        .map(|occ| Instance {
-            calendar: o.calendar.clone(),
-            name: o.name.clone(),
-            uid: o.uid.clone(),
-            title: text(&occ, "SUMMARY"),
-            location: text(&occ, "LOCATION"),
-            notes: text(&occ, "DESCRIPTION"),
-            all_day: matches!(occ.start, When::Day(_)),
-            start: occ.start,
-            end: occ.end,
-            repeats: occ.recurrence_id.is_some(),
-            age: age(occ.master.unwrap_or(occ.event), occ.start),
-            cancelled: occ.cancelled,
-            unanswered: unanswered(occ.event, occ.master, me),
-            invite: None,
-            mail: None,
-            refused: None,
-            alert: None,
-            alert_by: None,
-            join: crate::join::link(|name| all(&occ, name)),
-        })
+        .map(|occ| instance(o, &occ, me))
         .collect()
+}
+
+/// A property of an occurrence, or what it leaves to its series.
+fn value(occ: &Occurrence, name: &str) -> Option<String> {
+    occ.event.value(name).or_else(|| occ.master.and_then(|m| m.value(name))).map(unescape)
+}
+
+fn instance(o: &Object, occ: &Occurrence, me: &[String]) -> Instance {
+    let text = |name: &str| value(occ, name).unwrap_or_default();
+    // Every value of a property (CONFERENCE comes in several), as `value`.
+    let all = |name: &str| {
+        let of = |c: &Component| c.props.iter().filter(|p| p.name == name).map(|p| unescape(&p.value)).collect::<Vec<_>>();
+        Some(of(occ.event)).filter(|v| !v.is_empty()).or_else(|| occ.master.map(of)).unwrap_or_default()
+    };
+    Instance {
+        calendar: o.calendar.clone(),
+        name: o.name.clone(),
+        uid: o.uid.clone(),
+        title: text("SUMMARY"),
+        location: text("LOCATION"),
+        notes: text("DESCRIPTION"),
+        all_day: matches!(occ.start, When::Day(_)),
+        start: occ.start,
+        end: occ.end,
+        repeats: occ.recurrence_id.is_some(),
+        slot: occ.recurrence_id,
+        occurrence: occ.recurrence_id.filter(|_| occ.master.is_some()),
+        age: age(occ.master.unwrap_or(occ.event), occ.start),
+        cancelled: occ.cancelled,
+        unanswered: unanswered(occ.event, occ.master, me),
+        invite: None,
+        mail: None,
+        refused: None,
+        alert: None,
+        alert_by: None,
+        join: crate::join::link(all),
+    }
 }
 
 /// Whether an object (its iCalendar text) has an occurrence overlapping
@@ -653,12 +915,14 @@ fn describe_rule(rule: &str, start: Start) -> String {
         Start::Day(d) => d,
         Start::Time(t) => t.date_naive(),
     };
-    let days: Vec<&str> = get("BYDAY").map(|v| v.split(',').collect()).unwrap_or_default();
+    let mut days: Vec<&str> = get("BYDAY").map(|v| v.split(',').collect()).unwrap_or_default();
+    // In the week's order, whatever theirs (Google sorts them by name).
+    days.sort_by_key(|d| WEEKDAYS.iter().position(|(c, _)| d == c));
     let day_name = |code: &str| WEEKDAYS.iter().find(|(c, _)| code.ends_with(c)).map(|(_, n)| n.to_string());
     if !days.is_empty() {
         let plain: Option<Vec<String>> = days.iter().map(|d| (d.len() == 2).then(|| day_name(d)).flatten()).collect();
         match plain {
-            Some(names) if unit == "day" && names.len() == 5 && !names.iter().any(|n| n.starts_with('S')) && n.is_none() => out = "every weekday".into(),
+            Some(names) if (unit == "day" || unit == "week") && names.len() == 5 && !names.iter().any(|n| n.starts_with('S')) && n.is_none() => out = "every weekday".into(),
             Some(names) => out.push_str(&format!(" on {}", and_list(&names))),
             None => {
                 let named: Vec<String> = days
@@ -701,7 +965,11 @@ fn describe_rule(rule: &str, start: Start) -> String {
 /// For a repeating event: how it repeats, its first time (`23/10/2026
 /// 10:00`), and the zone both are in (for timed events: their own).
 pub fn describe(o: &Object) -> Option<(String, String, Option<DateTime<Tz>>)> {
-    let cals = ical::parse(&o.data).ok()?;
+    describe_ics(&o.data)
+}
+
+pub fn describe_ics(ics: &str) -> Option<(String, String, Option<DateTime<Tz>>)> {
+    let cals = ical::parse(ics).ok()?;
     let (master, _) = events(cals.first()?);
     let m = master?;
     let start = match m.prop("DTSTART").and_then(|p| parse_value(p, &p.value))? {
@@ -898,6 +1166,7 @@ pub fn write(existing: Option<&str>, e: &Edit) -> Result<(String, String)> {
     set_text(ev, "LOCATION", &e.location);
     set_text(ev, "DESCRIPTION", &e.notes);
     ev.props.retain(|p| p.name != "DURATION");
+    let before = (Repeat::of(ev), series_start(ev).map(when));
     let repeat = match e.repeat {
         Repeat::Custom if Repeat::of(ev) == Repeat::Custom => Repeat::Custom,
         Repeat::Custom => bail!("pick how it repeats"),
@@ -918,7 +1187,9 @@ pub fn write(existing: Option<&str>, e: &Edit) -> Result<(String, String)> {
         set(ev, "DTEND", &params, &e.end.format("%Y%m%dT%H%M%S").to_string());
     }
     if repeat != Repeat::Custom {
-        ev.props.retain(|p| p.name != "RRULE" && p.name != "RDATE" && p.name != "EXDATE");
+        // The occurrences taken off it stay so while it falls on them.
+        let same = before == (repeat, series_start(ev).map(when));
+        ev.props.retain(|p| p.name != "RRULE" && p.name != "RDATE" && (same || (p.name != "EXDATE" && p.name != SKIPPED)));
         if let Some(rule) = repeat.rule() {
             ev.push("RRULE", rule);
         }
@@ -1178,6 +1449,8 @@ mod tests {
         assert_eq!(say("DTSTART;TZID=Europe/Paris:20261020T100000\nRRULE:FREQ=WEEKLY"), ("Every week on Tuesday at 10:00".into(), "20/10/2026 10:00".into(), Some(Tz::Europe__Paris.with_ymd_and_hms(2026, 10, 20, 10, 0, 0).unwrap())));
         assert_eq!(say("DTSTART:20261020T080000Z\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH;UNTIL=20261231T000000Z").0, "Every 2 weeks on Monday and Thursday at 10:00, until 31/12/2026", "UTC is said in Paris time");
         assert_eq!(say("DTSTART:20261020T080000Z\nRRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR").0, "Every weekday at 10:00");
+        assert_eq!(say("DTSTART:20261020T080000Z\nRRULE:FREQ=WEEKLY;BYDAY=FR,MO,TH,TU,WE").0, "Every weekday at 10:00");
+        assert_eq!(say("DTSTART:20261020T080000Z\nRRULE:FREQ=WEEKLY;BYDAY=TH,MO").0, "Every week on Monday and Thursday at 10:00");
         assert_eq!(say("DTSTART:20261020T080000Z\nRRULE:FREQ=MONTHLY;BYDAY=-1FR;COUNT=6").0, "Every month on the last Friday at 10:00, 6 times");
         assert_eq!(say("DTSTART:20261023T080000Z\nRRULE:FREQ=MONTHLY").0, "Every month on the 23rd at 10:00");
         assert_eq!(say("DTSTART;VALUE=DATE:19900412\nRRULE:FREQ=YEARLY"), ("Every year on 12 April".into(), "12/04/1990".into(), None));

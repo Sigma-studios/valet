@@ -215,10 +215,13 @@ CREATE TABLE IF NOT EXISTS tree (
     mailbox INTEGER PRIMARY KEY, parent INTEGER, position INTEGER NOT NULL, label TEXT NOT NULL, special TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS tree_members (node INTEGER NOT NULL, member INTEGER NOT NULL, PRIMARY KEY (node, member));
 CREATE INDEX IF NOT EXISTS tree_members_member ON tree_members (member);
+-- `occurrence`: the one occurrence of a series it is about (its start there,
+-- as calendar::When::key has it), empty for the event itself.
 CREATE TABLE IF NOT EXISTS invites (
     id INTEGER PRIMARY KEY, account TEXT NOT NULL, uid TEXT NOT NULL, method TEXT NOT NULL, sequence INTEGER NOT NULL,
     summary TEXT NOT NULL, organizer TEXT NOT NULL, dtstart TEXT NOT NULL, ics TEXT NOT NULL,
-    response TEXT, received INTEGER NOT NULL, message TEXT NOT NULL DEFAULT '', UNIQUE (account, uid, method, sequence));
+    response TEXT, received INTEGER NOT NULL, message TEXT NOT NULL DEFAULT '', occurrence TEXT NOT NULL DEFAULT '',
+    UNIQUE (account, uid, occurrence, method, sequence));
 CREATE TABLE IF NOT EXISTS arrivals (seq INTEGER PRIMARY KEY AUTOINCREMENT, message INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, sender TEXT NOT NULL UNIQUE, node INTEGER);
 -- Attachments unticked in a message being written (see `aside`).
@@ -406,6 +409,30 @@ pub enum StoreMode {
     Remove,
 }
 
+/// Once: a database from before the changes to one occurrence of a series
+/// were told apart (they shared a key, so the second was dropped): the table
+/// made again with them in its key.
+fn invites_by_occurrence(c: &Connection) -> Result<()> {
+    let has: bool = c.query_row("SELECT COUNT(*) FROM pragma_table_info('invites') WHERE name = 'occurrence'", [], |r| r.get(0))?;
+    if has {
+        return Ok(());
+    }
+    let tx = c.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE invites RENAME TO invites_before;")?;
+    tx.execute_batch(SCHEMA)?;
+    let columns = "id, account, uid, method, sequence, summary, organizer, dtstart, ics, response, received, message";
+    tx.execute_batch(&format!("INSERT INTO invites ({columns}) SELECT {columns} FROM invites_before; DROP TABLE invites_before;"))?;
+    let rows: Vec<(i64, String)> = tx.prepare("SELECT id, ics FROM invites")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (id, ics) in rows {
+        let occurrence = crate::invites::occurrence(&ics);
+        if !occurrence.is_empty() {
+            tx.execute("UPDATE invites SET occurrence = ?2 WHERE id = ?1", params![id, occurrence])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 impl MailStore {
     pub fn open(path: &Path) -> Result<MailStore> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -444,6 +471,7 @@ impl MailStore {
                     c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
                 }
             }
+            invites_by_occurrence(&c)?;
         }
         Ok(store)
     }
@@ -1567,35 +1595,45 @@ impl MailStore {
 
     // Invitations
 
-    /// Records an invitation that came in mail `message` (its Message-ID).
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_invite(
-        &self,
-        account: &str,
-        uid: &str,
-        method: &str,
-        sequence: i64,
-        summary: &str,
-        organizer: &str,
-        dtstart: &str,
-        ics: &str,
-        message: &str,
-    ) -> Result<bool> {
-        let n = self.db().execute(
-            "INSERT OR IGNORE INTO invites (account, uid, method, sequence, summary, organizer, dtstart, ics, received, message)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![account, uid, method, sequence, summary, organizer, dtstart, ics, now(), message],
+    /// Records an invitation (or a cancellation), of the event or of one
+    /// `occurrence` of it. Sent again with the same sequence, the later one
+    /// (its DTSTAMP) stands, keeping its answer. False when it says nothing new.
+    pub fn add_invite(&self, i: &NewInvite) -> Result<bool> {
+        let c = self.db();
+        let n = c.execute(
+            "INSERT OR IGNORE INTO invites (account, uid, occurrence, method, sequence, summary, organizer, dtstart, ics, received, message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![i.account, i.uid, i.occurrence, i.method, i.sequence, i.summary, i.organizer, i.dtstart, i.ics, now(), i.message],
         )?;
-        Ok(n == 1)
+        if n == 1 {
+            return Ok(true);
+        }
+        let (id, had): (i64, String) = c.query_row(
+            "SELECT id, ics FROM invites WHERE account = ?1 AND uid = ?2 AND occurrence = ?3 AND method = ?4 AND sequence = ?5",
+            params![i.account, i.uid, i.occurrence, i.method, i.sequence],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if crate::invites::stamped(i.ics) <= crate::invites::stamped(&had) {
+            return Ok(false);
+        }
+        c.execute(
+            "UPDATE invites SET summary = ?2, organizer = ?3, dtstart = ?4, ics = ?5, message = ?6 WHERE id = ?1",
+            params![id, i.summary, i.organizer, i.dtstart, i.ics, i.message],
+        )?;
+        Ok(true)
     }
 
     /// Whether a later version of the event (or, for an invitation, its
-    /// cancellation) is already recorded.
-    pub fn invite_superseded(&self, account: &str, uid: &str, method: &str, sequence: i64) -> bool {
+    /// cancellation) is already recorded; for an `occurrence` of it, a later
+    /// one of that occurrence, or the whole called off (occurrences count
+    /// their versions apart, so a later series says nothing of them).
+    pub fn invite_superseded(&self, account: &str, uid: &str, occurrence: &str, method: &str, sequence: i64) -> bool {
         let c = self.db();
         c.query_row(
-            "SELECT 1 FROM invites WHERE account = ?1 AND uid = ?2 AND (sequence > ?3 OR (?4 = 'REQUEST' AND method = 'CANCEL' AND sequence = ?3))",
-            params![account, uid, sequence, method],
+            "SELECT 1 FROM invites WHERE account = ?1 AND uid = ?2 AND
+               ((occurrence = ?5 AND (sequence > ?3 OR (?4 = 'REQUEST' AND method = 'CANCEL' AND sequence = ?3)))
+                OR (?5 != '' AND occurrence = '' AND method = 'CANCEL' AND sequence >= ?3))",
+            params![account, uid, sequence, method, occurrence],
             |_| Ok(()),
         )
         .optional()
@@ -1605,11 +1643,20 @@ impl MailStore {
     }
 
     pub fn invites(&self) -> Vec<Invite> {
+        self.invites_where("method = 'REQUEST' ORDER BY dtstart DESC", [])
+    }
+
+    /// All that came for the event `uid`, cancellations too.
+    pub fn invites_of(&self, uid: &str) -> Vec<Invite> {
+        self.invites_where("uid = ?1 ORDER BY id", [uid])
+    }
+
+    fn invites_where(&self, sql: &str, args: impl rusqlite::Params) -> Vec<Invite> {
         let c = self.db();
         let mut st = c
-            .prepare("SELECT id, account, uid, method, summary, organizer, dtstart, ics, response, message FROM invites WHERE method = 'REQUEST' ORDER BY dtstart DESC")
+            .prepare(&format!("SELECT id, account, uid, method, summary, organizer, dtstart, ics, response, message, sequence, occurrence FROM invites WHERE {sql}"))
             .unwrap();
-        st.query_map([], |r| {
+        st.query_map(args, |r| {
             Ok(Invite {
                 id: r.get(0)?,
                 account: r.get(1)?,
@@ -1621,6 +1668,8 @@ impl MailStore {
                 ics: r.get(7)?,
                 response: r.get(8)?,
                 message: r.get(9)?,
+                sequence: r.get(10)?,
+                occurrence: r.get(11)?,
             })
         })
         .unwrap()
@@ -1633,15 +1682,23 @@ impl MailStore {
     }
 
     /// Records this version of an invitation as ignored if an earlier one of
-    /// the event was, in any account; says whether it did.
-    pub fn keep_ignored(&self, account: &str, uid: &str, sequence: i64) -> bool {
-        let n = self.db().execute(
+    /// the event (or of that occurrence) was, in any account; says whether
+    /// it did, or it was answered already.
+    pub fn keep_ignored(&self, account: &str, uid: &str, occurrence: &str, sequence: i64) -> bool {
+        let c = self.db();
+        let n = c.execute(
             "UPDATE invites SET response = 'IGNORED'
-             WHERE account = ?1 AND uid = ?2 AND method = 'REQUEST' AND sequence = ?3 AND response IS NULL
-               AND EXISTS (SELECT 1 FROM invites WHERE uid = ?2 AND response = 'IGNORED')",
-            params![account, uid, sequence],
+             WHERE account = ?1 AND uid = ?2 AND occurrence = ?4 AND method = 'REQUEST' AND sequence = ?3 AND response IS NULL
+               AND EXISTS (SELECT 1 FROM invites WHERE uid = ?2 AND occurrence IN ('', ?4) AND response = 'IGNORED')",
+            params![account, uid, sequence, occurrence],
         );
         n.is_ok_and(|n| n == 1)
+            || c.query_row(
+                "SELECT 1 FROM invites WHERE account = ?1 AND uid = ?2 AND occurrence = ?4 AND method = 'REQUEST' AND sequence = ?3 AND response IS NOT NULL",
+                params![account, uid, sequence, occurrence],
+                |_| Ok(()),
+            )
+            .is_ok()
     }
 
     pub fn set_invite_response(&self, id: i64, response: &str) -> Result<()> {
@@ -1655,10 +1712,10 @@ impl MailStore {
     }
 
     /// Gives the invitations of `account` with this key, not knowing their mail yet, `message`.
-    pub fn set_invite_mail(&self, account: &str, uid: &str, method: &str, sequence: i64, message: &str) -> Result<usize> {
+    pub fn set_invite_mail(&self, account: &str, uid: &str, occurrence: &str, method: &str, sequence: i64, message: &str) -> Result<usize> {
         Ok(self.db().execute(
-            "UPDATE invites SET message = ?5 WHERE account = ?1 AND uid = ?2 AND method = ?3 AND sequence = ?4 AND message = ''",
-            params![account, uid, method, sequence, message],
+            "UPDATE invites SET message = ?5 WHERE account = ?1 AND uid = ?2 AND occurrence = ?6 AND method = ?3 AND sequence = ?4 AND message = ''",
+            params![account, uid, method, sequence, message, occurrence],
         )?)
     }
 
@@ -1667,16 +1724,17 @@ impl MailStore {
         self.db().execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, 1)", [key]).is_ok_and(|n| n == 1)
     }
 
-    /// The real rows of the accounts' folders: (account, Message-ID, blob), newest first.
-    pub fn account_rows(&self) -> Vec<(String, String, String)> {
+    /// The real rows of the accounts' folders, for mail dated from `since`
+    /// (Unix seconds) on: (account, Message-ID, blob), newest first.
+    pub fn account_rows(&self, since: i64) -> Vec<(String, String, String)> {
         let c = self.db();
         let mut st = c
             .prepare(
                 "SELECT b.account, m.message_id, m.blob FROM messages m JOIN mailboxes b ON b.id = m.mailbox
-                 WHERE m.link IS NULL AND b.account IS NOT NULL AND m.message_id != '' ORDER BY m.date DESC",
+                 WHERE m.link IS NULL AND b.account IS NOT NULL AND m.message_id != '' AND m.date >= ?1 ORDER BY m.date DESC",
             )
             .unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().filter_map(Result::ok).collect()
+        st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().filter_map(Result::ok).collect()
     }
 
     /// The message of `account` with this Message-ID, out of the trash and
@@ -1711,6 +1769,24 @@ pub struct Invite {
     pub response: Option<String>,
     /// The Message-ID of the mail it came in ('' when not known).
     pub message: String,
+    pub sequence: i64,
+    /// The one occurrence of a series it is about (`When::key`), or ''.
+    pub occurrence: String,
+}
+
+/// An invitation or a cancellation to record.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewInvite<'a> {
+    pub account: &'a str,
+    pub uid: &'a str,
+    pub occurrence: &'a str,
+    pub method: &'a str,
+    pub sequence: i64,
+    pub summary: &'a str,
+    pub organizer: &'a str,
+    pub dtstart: &'a str,
+    pub ics: &'a str,
+    pub message: &'a str,
 }
 
 #[cfg(test)]
@@ -1789,11 +1865,11 @@ mod tests {
         assert_eq!(s.message_with_id("home", &mid), None, "another account's");
         assert_eq!(s.message_with_id("work", ""), None);
 
-        s.add_invite("work", "u", "REQUEST", 0, "Sync", "o@x.fr", "20991023T100000Z", "", "").unwrap();
+        s.add_invite(&NewInvite { account: "work", uid: "u", method: "REQUEST", sequence: 0, dtstart: "20991023T100000Z", ..Default::default() }).unwrap();
         assert!(s.invites_without_mail());
-        assert_eq!(s.set_invite_mail("work", "u", "REQUEST", 1, &mid).unwrap(), 0, "another version");
-        assert_eq!(s.set_invite_mail("work", "u", "REQUEST", 0, &mid).unwrap(), 1);
-        assert_eq!(s.set_invite_mail("work", "u", "REQUEST", 0, "<other>").unwrap(), 0, "kept once known");
+        assert_eq!(s.set_invite_mail("work", "u", "", "REQUEST", 1, &mid).unwrap(), 0, "another version");
+        assert_eq!(s.set_invite_mail("work", "u", "", "REQUEST", 0, &mid).unwrap(), 1);
+        assert_eq!(s.set_invite_mail("work", "u", "", "REQUEST", 0, "<other>").unwrap(), 0, "kept once known");
         assert_eq!(s.invites()[0].message, mid);
         assert!(!s.invites_without_mail());
         assert!(s.first_time("k") && !s.first_time("k"));
@@ -1802,15 +1878,15 @@ mod tests {
         let response = |account: &str, sequence: i64| {
             s.db().query_row("SELECT response FROM invites WHERE account = ?1 AND uid = 'u' AND sequence = ?2", params![account, sequence], |r| r.get::<_, Option<String>>(0)).unwrap()
         };
-        assert!(!s.keep_ignored("work", "u", 0), "nothing ignored yet");
+        assert!(!s.keep_ignored("work", "u", "", 0), "nothing ignored yet");
         let first = s.invites()[0].id;
         s.set_invite_response(first, "IGNORED").unwrap();
-        s.add_invite("work", "u", "REQUEST", 1, "Sync", "o@x.fr", "20991023T100000Z", "", "").unwrap();
-        s.add_invite("home", "u", "REQUEST", 0, "Sync", "o@x.fr", "20991023T100000Z", "", "").unwrap();
-        assert!(s.keep_ignored("work", "u", 1) && s.keep_ignored("home", "u", 0));
+        s.add_invite(&NewInvite { account: "work", uid: "u", method: "REQUEST", sequence: 1, dtstart: "20991023T100000Z", ..Default::default() }).unwrap();
+        s.add_invite(&NewInvite { account: "home", uid: "u", method: "REQUEST", sequence: 0, dtstart: "20991023T100000Z", ..Default::default() }).unwrap();
+        assert!(s.keep_ignored("work", "u", "", 1) && s.keep_ignored("home", "u", "", 0));
         assert_eq!((response("work", 1), response("home", 0)), (Some("IGNORED".into()), Some("IGNORED".into())));
-        s.add_invite("work", "other", "REQUEST", 0, "Other", "o@x.fr", "20991023T100000Z", "", "").unwrap();
-        assert!(!s.keep_ignored("work", "other", 0), "another event's isn't");
+        s.add_invite(&NewInvite { account: "work", uid: "other", method: "REQUEST", sequence: 0, dtstart: "20991023T100000Z", ..Default::default() }).unwrap();
+        assert!(!s.keep_ignored("work", "other", "", 0), "another event's isn't");
     }
 
     #[test]
@@ -2020,13 +2096,59 @@ mod tests {
     #[test]
     fn invitations_out_of_order() {
         let s = MailStore::memory();
-        s.add_invite("w", "u", "REQUEST", 2, "", "", "", "", "").unwrap();
-        assert!(s.invite_superseded("w", "u", "REQUEST", 1), "an older version");
-        assert!(!s.invite_superseded("w", "u", "REQUEST", 2) && !s.invite_superseded("w", "u", "REQUEST", 3));
-        assert!(!s.invite_superseded("x", "u", "REQUEST", 1), "another account's");
-        s.add_invite("w", "u", "CANCEL", 3, "", "", "", "", "").unwrap();
-        assert!(s.invite_superseded("w", "u", "REQUEST", 3), "cancelled");
-        assert!(!s.invite_superseded("w", "u", "REQUEST", 4), "invited again");
-        assert!(s.invite_superseded("w", "u", "CANCEL", 1));
+        s.add_invite(&NewInvite { account: "w", uid: "u", method: "REQUEST", sequence: 2, dtstart: "", ..Default::default() }).unwrap();
+        assert!(s.invite_superseded("w", "u", "", "REQUEST", 1), "an older version");
+        assert!(!s.invite_superseded("w", "u", "", "REQUEST", 2) && !s.invite_superseded("w", "u", "", "REQUEST", 3));
+        assert!(!s.invite_superseded("x", "u", "", "REQUEST", 1), "another account's");
+        s.add_invite(&NewInvite { account: "w", uid: "u", method: "CANCEL", sequence: 3, dtstart: "", ..Default::default() }).unwrap();
+        assert!(s.invite_superseded("w", "u", "", "REQUEST", 3), "cancelled");
+        assert!(!s.invite_superseded("w", "u", "", "REQUEST", 4), "invited again");
+        assert!(s.invite_superseded("w", "u", "", "CANCEL", 1));
+        assert!(s.invite_superseded("w", "u", "1", "REQUEST", 3) && !s.invite_superseded("w", "u", "1", "REQUEST", 4), "an occurrence of it: with it");
+
+        // Two occurrences with the same sequence are two invitations, and a
+        // later series says nothing of them.
+        let one = |occurrence: &str, sequence: i64, ics: &str| s.add_invite(&NewInvite { account: "w", uid: "v", occurrence, method: "REQUEST", sequence, ics, ..Default::default() }).unwrap();
+        assert!(one("", 5, "") && one("1", 1, "") && one("2", 1, "") && !one("2", 1, ""));
+        assert!(!s.invite_superseded("w", "v", "1", "REQUEST", 1));
+
+        // Sent again without a new sequence: the later one stands, answered still.
+        let ics = |stamp: &str| format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:v\r\nDTSTAMP:{stamp}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        assert!(one("3", 0, &ics("20261001T100000Z")));
+        let id = s.invites().into_iter().find(|i| i.occurrence == "3").unwrap().id;
+        s.set_invite_response(id, "ACCEPTED").unwrap();
+        assert!(one("3", 0, &ics("20261002T100000Z")) && !one("3", 0, &ics("20261001T120000Z")));
+        let now = s.invite(id).unwrap();
+        assert!(now.ics.contains("20261002") && now.response.as_deref() == Some("ACCEPTED"));
+    }
+
+    #[test]
+    fn invites_table_from_before_occurrences() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE invites (
+                id INTEGER PRIMARY KEY, account TEXT NOT NULL, uid TEXT NOT NULL, method TEXT NOT NULL, sequence INTEGER NOT NULL,
+                summary TEXT NOT NULL, organizer TEXT NOT NULL, dtstart TEXT NOT NULL, ics TEXT NOT NULL,
+                response TEXT, received INTEGER NOT NULL, message TEXT NOT NULL DEFAULT '', UNIQUE (account, uid, method, sequence));
+             INSERT INTO invites VALUES (4, 'w', 'u', 'REQUEST', 0, 'Weekly', 'o', '20261116T140000', 'BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:u
+DTSTART:20261116T130000Z
+RRULE:FREQ=WEEKLY
+END:VEVENT
+END:VCALENDAR', 'ACCEPTED', 1, 'm');
+             INSERT INTO invites VALUES (7, 'w', 'u', 'REQUEST', 1, 'Weekly', 'o', '20261209T140000', 'BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:u
+RECURRENCE-ID:20261207T130000Z
+DTSTART:20261209T130000Z
+END:VEVENT
+END:VCALENDAR', NULL, 2, '');",
+        )
+        .unwrap();
+        let s = MailStore::with(c).unwrap();
+        let mut rows: Vec<_> = s.invites().into_iter().map(|i| (i.id, i.occurrence, i.response, i.message)).collect();
+        rows.sort();
+        assert_eq!(rows, [(4, String::new(), Some("ACCEPTED".into()), "m".into()), (7, "1796648400".into(), None, String::new())]);
     }
 }

@@ -26,7 +26,10 @@ the native apps of every device.
   which names the events each one would overlap: the organizer gets the reply
   from the account the invitation came to. Answering, you pick the calendar
   it goes in and, if you like, the alert pattern it follows. It shows those not answered yet,
-  for events still to come, and searches and filters them all like the mail.
+  for events still to come (repeating ones while they go on, with how they
+  repeat and when next), and searches and filters them all like the mail.
+  An organizer moving or calling off one time of a repeating event changes
+  that one only; it is answered by itself.
   *Ignore* takes one off the calendar without telling the organizer; its
   later versions (the event moved), and the same invitation come to another
   of your accounts, stay ignored.
@@ -156,7 +159,10 @@ Change its alerts, as many as you like, in Settings → Alert patterns.
 At the server's root, with the same password. The bar holds the everyday
 things: **Mail** (the webmail), **Calendar** (month, week and day views of
 every calendar, repeating events included; events are added, edited and
-deleted there, and reach every app at its next sync), and **Invitations**
+deleted there, and reach every app at its next sync; *Skip this one* takes
+one time of a repeating event off, alerts included and in every app, the
+others staying: it still shows, faded, with *Refused or skipped* ticked, to
+put it back), and **Invitations**
 (events waiting for an answer). **Settings** holds the rest: the time zone
 every page shows times in (Paris unless changed; hovering a time names its
 zone, and the device's own time when it is set to another), how long a

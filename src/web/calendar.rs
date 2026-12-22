@@ -60,25 +60,22 @@ pub async fn month(State(app): St, headers: HeaderMap, Path(key): Path<String>) 
     let Some((first, next)) = month_bounds(&key) else { return StatusCode::NOT_FOUND.into_response() };
     let (from, to) = (secs(first) - 86400, secs(next) + 86400);
     let me = app.addresses();
-    // The latest invitation of each event, for the ones not answered yet,
-    // and the mail it came in.
-    let mut invites: HashMap<String, crate::mailstore::Invite> = HashMap::new();
+    // The latest invitation of each event, and of each occurrence changed
+    // alone, for the ones not answered yet, and the mail it came in.
+    let mut invites: HashMap<String, HashMap<String, crate::mailstore::Invite>> = HashMap::new();
     for i in app.mail.invites() {
-        match invites.get(&i.uid) {
-            Some(had) if had.id > i.id => {}
-            _ => {
-                invites.insert(i.uid.clone(), i);
-            }
+        let of = invites.entry(i.uid.clone()).or_default();
+        if of.get(&i.occurrence).is_none_or(|had| had.id < i.id) {
+            of.insert(i.occurrence.clone(), i);
         }
     }
-    let mut mails: HashMap<String, Option<i64>> = HashMap::new();
+    let mut mails: HashMap<i64, Option<i64>> = HashMap::new();
     let patterns = app.store.patterns();
     let objects = app.store.all_objects();
     let mut events: Vec<calendar::Instance> = objects
         .iter()
         .flat_map(|o| {
-            let inv = invites.get(&o.uid);
-            let mail = inv.and_then(|inv| *mails.entry(o.uid.clone()).or_insert_with(|| app.mail.message_with_id(&inv.account, &inv.message)));
+            let of = invites.get(&o.uid);
             let mut found = calendar::instances(o, from, to, &me);
             // The pattern its alerts follow (only for events in the month).
             let (source, alert) = if found.is_empty() { (Source::Nothing, None) } else { app.store.decision(&patterns, o) };
@@ -88,10 +85,17 @@ pub async fn month(State(app): St, headers: HeaderMap, Path(key): Path<String>) 
                 Source::Default(_) => Some("default"),
                 Source::Manual | Source::Nothing => None,
             };
+            found.extend(calendar::skipped(o, from, to, &me));
             for i in &mut found {
+                let alone = i.slot.and_then(|w| of?.get(&w.key()));
+                let series = of.and_then(|of| of.get(""));
+                // The occurrence's own, unless it is answered and the series isn't.
+                let inv = alone.filter(|a| a.response.is_none()).or(series).or(alone);
                 i.invite = i.unanswered.then(|| inv.map(|inv| inv.id)).flatten();
-                i.mail = mail;
-                (i.alert, i.alert_by) = (alert, alert_by);
+                i.mail = alone.or(series).and_then(|inv| *mails.entry(inv.id).or_insert_with(|| app.mail.message_with_id(&inv.account, &inv.message)));
+                if i.refused.is_none() {
+                    (i.alert, i.alert_by) = (alert, alert_by);
+                }
             }
             found
         })
@@ -100,13 +104,11 @@ pub async fn month(State(app): St, headers: HeaderMap, Path(key): Path<String>) 
     // deleted), from what the invitation said: the page draws them only
     // when asked.
     let kept: std::collections::HashSet<&str> = objects.iter().map(|o| o.uid.as_str()).collect();
-    for inv in invites.values().filter(|i| !kept.contains(i.uid.as_str())) {
-        let mut cal = match crate::ical::parse(&inv.ics).ok().and_then(|mut c| c.pop()) {
-            Some(c) => c,
-            None => continue,
-        };
-        cal.props.retain(|p| p.name != "METHOD");
-        let sequence = cal.children.iter().find_map(|e| e.value("SEQUENCE")).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let gone = invites.iter().filter(|(uid, _)| !kept.contains(uid.as_str()));
+    // The event itself, with what was said of its occurrences; else the
+    // latest of those.
+    for inv in gone.filter_map(|(_, of)| of.get("").or_else(|| of.values().max_by_key(|i| i.id))) {
+        let Some(cal) = crate::invites::assembled(&app, inv) else { continue };
         let object = crate::store::Object { calendar: String::new(), name: format!("invite-{}", inv.id), uid: inv.uid.clone(), data: cal.to_ics(), ..Default::default() };
         let refused = match inv.response.as_deref() {
             Some("DECLINED") => "declined",
@@ -114,10 +116,10 @@ pub async fn month(State(app): St, headers: HeaderMap, Path(key): Path<String>) 
             _ => "deleted",
         };
         // Called off since: valet keeps the cancellation, not a copy to mark.
-        let called_off = app.mail.invite_superseded(&inv.account, &inv.uid, "REQUEST", sequence);
+        let called_off = app.mail.invite_superseded(&inv.account, &inv.uid, &inv.occurrence, "REQUEST", inv.sequence);
         let mail = app.mail.message_with_id(&inv.account, &inv.message);
         for mut i in calendar::instances(&object, from, to, &me) {
-            (i.refused, i.invite, i.mail, i.unanswered) = (Some(refused), Some(inv.id), mail, false);
+            (i.refused, i.invite, i.mail, i.unanswered, i.occurrence) = (Some(refused), Some(inv.id), mail, false, None);
             i.cancelled |= called_off;
             events.push(i);
         }
@@ -274,6 +276,32 @@ pub async fn delete(State(app): St, headers: HeaderMap, form: Result<axum::extra
         Ok(true) => axum::Json(json!({ "ok": true })).into_response(),
         Ok(false) => refused("that event is gone"),
         Err(e) => refused(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SkipForm {
+    calendar: String,
+    name: String,
+    /// Its start in the series, as the feed gave it.
+    occurrence: String,
+    /// Put it back instead.
+    #[serde(default)]
+    back: Option<String>,
+}
+
+/// Skips one occurrence of a repeating event, or puts it back: the others
+/// stay. It is off the calendar and rings nowhere, apps included; the page
+/// draws it with the refused invitations. The organizer isn't told.
+pub async fn skip(State(app): St, headers: HeaderMap, form: Result<axum::extract::Form<SkipForm>, FormRejection>) -> Response {
+    if !authed(&app, &headers) {
+        return unauthorized();
+    }
+    let Ok(axum::extract::Form(f)) = form else { return refused("not changed: that event can't be found") };
+    let Some(w) = calendar::When::from_key(&f.occurrence) else { return refused("not changed: which occurrence?") };
+    match crate::invites::skip(&app, &f.calendar, &f.name, w, f.back.is_none()) {
+        Ok(()) => axum::Json(json!({ "ok": true })).into_response(),
+        Err(e) => refused(format!("not changed: {e:#}")),
     }
 }
 

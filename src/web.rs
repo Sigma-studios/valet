@@ -30,6 +30,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/calendar/event", get(calendar::event).post(calendar::save))
         .route("/calendar/event/delete", post(calendar::delete))
         .route("/calendar/invite", post(calendar::answer))
+        .route("/calendar/event/skip", post(calendar::skip))
         .route("/calendar/alarms.json", get(calendar::alarms))
         .route("/calendar/birthdays", get(calendar::birthdays).post(calendar::save_birthday))
         .route("/api/agenda", get(agenda::agenda))
@@ -142,10 +143,12 @@ pub fn set_app(app: &Arc<App>) {
     let _ = APP.set(Arc::downgrade(app));
 }
 
-/// Invitations not answered yet, for events still to come.
+/// Invitations not answered yet, for events still to come (or repeating
+/// ones that still go on).
 fn waiting(app: &App) -> Vec<crate::mailstore::Invite> {
-    let today = crate::util::today();
-    app.mail.invites().into_iter().filter(|i| i.response.is_none() && i.dtstart.get(..8).is_some_and(|d| d >= today.as_str())).collect()
+    let all = app.mail.invites();
+    let open = crate::invites::open(app, &all);
+    all.into_iter().filter(|i| open.contains(&i.id) && crate::invites::next(i).is_some()).collect()
 }
 
 /// Where settings live; the rest of the bar is for every day.
@@ -857,6 +860,43 @@ fn starts(ics: &str) -> Markup {
     }
 }
 
+fn lower_first(s: &str) -> String {
+    s.get(..1).map_or_else(String::new, |c| c.to_lowercase() + &s[1..])
+}
+
+fn said(w: crate::calendar::When) -> Markup {
+    match w {
+        crate::calendar::When::At(t) => at(t),
+        crate::calendar::When::Day(d) => html! { (d.format("%d/%m/%Y")) },
+    }
+}
+
+/// For an invitation to a repeating event: how it repeats and when next;
+/// or, about one occurrence only, which (of `series`, when it's there).
+fn repeats(i: &crate::mailstore::Invite, next: Option<crate::calendar::When>, series: Option<&Object>) -> Markup {
+    if let Some(w) = crate::calendar::When::from_key(&i.occurrence) {
+        let moved = crate::calendar::first_start(&i.ics) != Some(w);
+        return html! {
+            div.small.repeats {
+                "🔁 One time only of a repeating event"
+                @if let Some((rule, _, _)) = series.and_then(crate::calendar::describe) { " (" (lower_first(&rule)) ")" }
+                @if moved { ": moved from " (said(w)) } @else { ": the one of " (said(w)) }
+            }
+        };
+    }
+    let Some((rule, _, zoned)) = crate::calendar::describe_ics(&i.ics) else { return html! {} };
+    html! {
+        div.small.repeats {
+            "🔁 " b { (rule) }
+            @if let Some(t) = zoned.filter(|t| t.timezone() != crate::calendar::default_zone()) { " (" (crate::calendar::zone_label(t.timezone())) ")" }
+            @match next {
+                Some(w) => { " · next: " (said(w)) },
+                None => { " · over" },
+            }
+        }
+    }
+}
+
 /// The alerts an event has right now, described.
 fn current_alerts(o: &Object) -> String {
     let Ok(cals) = ical::parse(&o.data) else { return String::new() };
@@ -1332,11 +1372,12 @@ impl InvitesQuery {
         on
     }
 
-    fn keeps(&self, i: &crate::mailstore::Invite, today: &str, words: &[String]) -> bool {
-        let upcoming = i.dtstart.get(..8).is_some_and(|d| d >= today);
+    /// `open`: still to answer; `upcoming`: it happens again, or for the
+    /// first time, from today on.
+    fn keeps(&self, i: &crate::mailstore::Invite, open: bool, upcoming: bool, words: &[String]) -> bool {
         let from = self.from.trim().to_lowercase();
         (match self.status.as_str() {
-            "" => i.response.is_none(),
+            "" => open,
             "answered" => i.response.is_some(),
             _ => true,
         }) && (match self.when.as_str() {
@@ -1416,20 +1457,21 @@ async fn invitations_page(State(app): St, headers: HeaderMap, Query(mut q): Quer
     if !matches!(q.when.as_str(), "past" | "all") {
         q.when.clear();
     }
-    let today = crate::util::today();
     let words: Vec<String> = q.q.split_whitespace().map(str::to_lowercase).collect();
     let all = app.mail.invites();
     let mut organizers: Vec<&str> = all.iter().map(|i| i.organizer.as_str()).filter(|o| !o.is_empty()).collect();
     organizers.sort_unstable();
     organizers.dedup();
-    let mut found: Vec<&crate::mailstore::Invite> = all.iter().filter(|i| q.keeps(i, &today, &words)).collect();
+    let open = crate::invites::open(&app, &all);
+    let upcoming: std::collections::HashMap<i64, crate::calendar::When> = all.iter().filter_map(|i| Some((i.id, crate::invites::next(i)?))).collect();
+    let mut found: Vec<&crate::mailstore::Invite> =
+        all.iter().filter(|i| q.keeps(i, open.contains(&i.id), upcoming.contains_key(&i.id), &words)).collect();
     // The next ones first, then the latest past.
-    let upcoming = |i: &crate::mailstore::Invite| i.dtstart.get(..8).is_some_and(|d| d >= today.as_str());
-    found.sort_by(|a, b| match (upcoming(a), upcoming(b)) {
-        (true, true) => a.dtstart.cmp(&b.dtstart),
-        (false, false) => b.dtstart.cmp(&a.dtstart),
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
+    found.sort_by(|a, b| match (upcoming.get(&a.id), upcoming.get(&b.id)) {
+        (Some(x), Some(y)) => x.secs().cmp(&y.secs()),
+        (None, None) => b.dtstart.cmp(&a.dtstart),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
     });
     let total = found.len();
     found.truncate(200);
@@ -1444,12 +1486,20 @@ async fn invitations_page(State(app): St, headers: HeaderMap, Query(mut q): Quer
     let unanswered = found.iter().any(|i| i.response.is_none());
     let objects = if unanswered { app.store.all_objects() } else { vec![] };
     let now = crate::mailstore::now();
+    // One occurrence of a series that is in a calendar is answered there.
+    let series_in = |i: &crate::mailstore::Invite| {
+        let o = (!i.occurrence.is_empty()).then(|| app.store.find_uid(&i.uid)).flatten()?;
+        o.recurring.then_some(o)
+    };
     let card = |i: &crate::mailstore::Invite| html! {
+        @let series = series_in(i);
         div.card {
             div style="display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap" {
                 div {
                     b { (i.summary) }
+                    (repeats(i, upcoming.get(&i.id).copied(), series.as_ref()))
                     div.small.muted {
+                        @if i.occurrence.is_empty() && crate::calendar::describe_ics(&i.ics).is_some() { "starting " }
                         (starts(&i.ics)) " · from " (i.organizer)
                         @if accounts.len() > 1 { @if let Some(a) = account_name(&i.account) { " · to " (a) } }
                         @if let Some(m) = app.mail.message_with_id(&i.account, &i.message) { " · " a href={"/msg/" (m)} { "the mail" } }
@@ -1477,11 +1527,13 @@ async fn invitations_page(State(app): St, headers: HeaderMap, Query(mut q): Quer
             }
             form.row method="post" action={"/invites/" (i.id)} data-busy style="margin-top:10px" {
                 input type="hidden" name="back" value=(here);
-                label { "Put it in" select name="calendar" {
+                @if let Some(o) = &series {
+                    span.small.muted { "Only this one: its series is in " (calendar_name(&o.calendar)) }
+                } @else { label { "Put it in" select name="calendar" {
                     @for c in &calendars { option value=(c.id) { (c.name) } }
                     option value="" { "Invitations" }
-                } }
-                @if !patterns.is_empty() {
+                } } }
+                @if series.is_none() && !patterns.is_empty() {
                     @let chosen = app.store.find_uid(&i.uid).and_then(|o| app.store.choice(&o.calendar, &o.uid));
                     label title="The alert pattern its alerts follow; Automatic: the calendar's default, or alerts it came with" {
                         "Alerts" (pattern_select("pattern", &patterns, chosen, "Automatic"))

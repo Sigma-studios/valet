@@ -266,6 +266,44 @@ def main():
     r = s.post(f"{WEB}/calendar/invite", data={"invite": weekly()[0]["invite"], "answer": "IGNORED", "calendar": ""})
     wk = refused("Weekly")
     check(r.ok and not weekly() and len(wk) == 5 and all(e["repeats"] and e["refused"] == "ignored" for e in wk), f"ignored: still five, flagged: {len(wk)}")
+    # Another, begun long ago: it waits while it goes on, said with how it
+    # repeats. One time of it moved by the organizer leaves the others.
+    # (From someone else: who writes the most is checked below.)
+    begun = (invite.replace(b"ignore-me@e2e", b"series@e2e").replace(b"Planning", b"Sprint").replace(b"From: Org <org@", b"From: Cal <cal@")
+             .replace(b"DTSTART:20991105T100000Z\r\nDTEND:20991105T110000Z", b"DTSTART:20240102T090000Z\r\nDTEND:20240102T093000Z\r\nRRULE:FREQ=WEEKLY"))
+    g = gm_imap("test")
+    g.append("INBOX", None, None, begun)
+    g.logout()
+    waiting = lambda: s.get(f"{WEB}/invitations").text
+    wait(lambda: "Sprint" in waiting(), "a weekly one begun in 2024 is waiting")
+    check(re.search(r"Every week on Tuesday at 10:00</b> · next: <time", waiting()), "with how it repeats, and when next")
+    sprint = lambda off=False: [e for e in s.get(f"{WEB}/calendar/month/2099-12").json()["events"] if e["title"] == "Sprint" and bool(e.get("refused")) == off]
+    count = len(sprint())
+    r = s.post(f"{WEB}/calendar/invite", data={"invite": sprint()[0]["invite"], "answer": "ACCEPTED", "calendar": "calendar"})
+    check(r.ok and count >= 5 and len(sprint()) == count and not sprint()[0]["unanswered"], f"accepted: {count} times that month")
+    g = gm_imap("test")
+    g.append("INBOX", None, None, begun.replace(b"<series@e2e>", b"<moved@e2e>").replace(b"RRULE:FREQ=WEEKLY", b"SEQUENCE:1\r\nRECURRENCE-ID:20991208T090000Z")
+             .replace(b"DTSTART:20240102T090000Z\r\nDTEND:20240102T093000Z", b"DTSTART:20991210T150000Z\r\nDTEND:20991210T153000Z"))
+    g.logout()
+    day = lambda d, h: int(datetime(2099, 12, d, h, tzinfo=timezone.utc).timestamp())
+    starts = lambda off=False: {e["start"] for e in sprint(off)}
+    wait(lambda: day(10, 15) in starts(), "one of them moved")
+    check(len(sprint()) == count and day(8, 9) not in starts() and {day(1, 9), day(15, 9)} <= starts(), "the others stay")
+    check("One time only of a repeating event" in waiting() and "its series is in Calendar" in waiting(), "asked about by itself")
+    moved_inv = re.search(r'action="/invites/(\d+)"', waiting()).group(1)
+    r = s.post(f"{WEB}/invites/{moved_inv}", data={"answer": "ACCEPTED", "calendar": ""})
+    check(flash(r)[0] and len(sprint()) == count and all(e["calendar"] == "calendar" for e in sprint()) and "Nothing waiting" in waiting(), f"accepted, where its series is: {flash(r)}")
+    # One time skipped: off the calendar and the agenda, back as it was.
+    e = next(e for e in sprint() if e["start"] == day(10, 15))
+    r = s.post(f"{WEB}/calendar/event/skip", data={"calendar": e["calendar"], "name": e["name"], "occurrence": e["occurrence"]})
+    check(r.ok and day(10, 15) not in starts() and len(sprint()) == count - 1, f"one skipped: {r.text}")
+    check([(x["start"], x["refused"]) for x in sprint(True)] == [(day(10, 15), "skipped")], "still in the feed, flagged")
+    agenda = s.get(f"{WEB}/api/agenda", params={"from": "2099-12-10", "days": 1}).json()["events"]
+    check(not [x for x in agenda if x["title"] == "Sprint"], "not in the agenda")
+    r = s.post(f"{WEB}/calendar/event/skip", data={"calendar": e["calendar"], "name": e["name"], "occurrence": e["occurrence"], "back": "1"})
+    check(r.ok and day(10, 15) in starts() and not sprint(True), f"put back: {r.text}")
+    r = s.post(f"{WEB}/calendar/event/skip", data={"calendar": e["calendar"], "name": e["name"], "occurrence": day(11, 9)})
+    check(r.status_code == 422 and "no such occurrence" in r.json()["error"], "a time it isn't on is refused")
     m.logout()
 
     # Open pages are told of changes, to fetch their list again.
@@ -508,7 +546,7 @@ def filters(s, inbox):
     check(not listed(q="eport") and not listed(q="report zzz"), "not the middle of a word; nothing without every word")
     with_files = listed(attachment="1")
     check("filt-att" in with_files and "filt-old" not in with_files and "Invitation: Planning" not in with_files, f"with attachments (an invitation's .ics isn't one): {with_files}")
-    check(listed(invite="1") == {"Invitation: Planning", "Invitation: Retro", "Invitation: Standup", "Invitation: Weekly"}, "invitations, not the answer to one")
+    check(listed(invite="1") == {"Invitation: Planning", "Invitation: Retro", "Invitation: Standup", "Invitation: Weekly", "Invitation: Sprint"}, "invitations, not the answer to one")
     starred = listed(starred="1")
     check("filt-att" in starred and "filt-old" not in starred, "starred only")
     check("ahead" in listed(read="read") and "ahead" not in listed(read="unread") and "filt-att" in listed(read="unread"), "read, unread")
