@@ -215,6 +215,7 @@ async fn relay(app: &App, envelope_from: &str, to: &[String], data: &[u8]) -> Re
         .find_map(|addr| accounts.iter().find(|a| a.sends_now(addr)).or_else(|| accounts.iter().find(|a| a.sends_as(addr))).map(|a| (a, addr.clone())))
         .ok_or_else(|| anyhow::anyhow!("no account sends as {envelope_from}: add it to an account's aliases on valet's Mail page"))?;
     accounts::send(acc, &app.mail, &sender, to, &strip_bcc(data)).await?;
+    crate::invites::replied_by_app(app, data);
     Ok(acc.name.clone())
 }
 

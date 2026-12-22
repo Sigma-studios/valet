@@ -9,6 +9,7 @@ import html
 import imaplib
 import os
 import re
+import smtplib
 import socket
 import sys
 import time
@@ -337,8 +338,10 @@ def main():
     # After storage (Settings shows what's used, worked out at most every minute).
     search_delay(s, inbox)
     mail_rules(s, inbox)
+    told = answered_in_an_app(s)
     unticked_attachments(s, sys.argv[1] if len(sys.argv) > 1 else None)
     writing(s, sys.argv[1] if len(sys.argv) > 1 else None)
+    told()
     if len(sys.argv) > 1 and os.access(__import__("cdp").CHROME, os.X_OK):
         scrolling(s, sys.argv[1])
         phone_reading(s, sys.argv[1])
@@ -1035,6 +1038,59 @@ def writing(s, out):
     check(s.get(f"{WEB}/box/{node_id(s, 'Drafts')}").text.count("wr-leave") == 1 or list(drafts()).count("wr-leave") == 1, "once")
     check(not b.errors, f"no script errors: {b.errors}")
     b.close()
+
+
+def answered_in_an_app(s):
+    """Invitations answered in a calendar app, over CalDAV: answered in valet
+    too, the organizer told once. Returns the checks that take a while."""
+    auth = (os.environ["VALET_USER"], os.environ["VALET_PASSWORD"])
+    g = gm_imap("test")
+    for name in ("app-yes", "app-no", "app-mails"):
+        g.append("INBOX", None, None, (
+            f"From: Org <org@local.test>\r\nTo: test@local.test\r\nSubject: Invitation: {name}\r\nMessage-ID: <{name}@e2e>\r\nMIME-Version: 1.0\r\n"
+            "Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\nBEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n"
+            f"UID:{name}@e2e\r\nSEQUENCE:0\r\nDTSTAMP:20261001T100000Z\r\nDTSTART:20991210T100000Z\r\nDTEND:20991210T110000Z\r\nSUMMARY:{name}\r\n"
+            "ORGANIZER:mailto:org@local.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:test@local.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").encode())
+    g.logout()
+    s.post(f"{WEB}/mail/refresh")
+    events = lambda: {e["title"]: e for e in s.get(f"{WEB}/calendar/month/2099-12").json()["events"] if e["title"].startswith("app-") and not e.get("refused")}
+    wait(lambda: len(events()) == 3, "three invitations, on the calendar")
+
+    def save(name, answer, to):
+        e = events()[name]
+        url = lambda cal: f"{WEB}/dav/cal/{cal}/{requests.utils.quote(e['name'])}"
+        r = requests.get(url(e["calendar"]), auth=auth)
+        body = r.text.replace("PARTSTAT=NEEDS-ACTION", f"PARTSTAT={answer}")
+        assert body != r.text, r.text
+        return requests.put(url(to), data=body.encode(), auth=auth, headers={"Content-Type": "text/calendar"}).status_code
+
+    check(save("app-yes", "ACCEPTED", "calendar") == 201, "accepted in an app, into a calendar")
+    check(save("app-no", "DECLINED", "invitations") == 204, "another declined")
+    # An app that emails the organizer itself, through valet.
+    m = smtplib.SMTP("127.0.0.1", 11587)
+    m.login(*auth)
+    m.sendmail("test@local.test", ["org@local.test"], (
+        "From: test@local.test\r\nTo: org@local.test\r\nSubject: Accepted: app-mails\r\nMessage-ID: <app-reply@e2e>\r\nMIME-Version: 1.0\r\n"
+        "Content-Type: text/calendar; method=REPLY\r\n\r\nBEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:app-mails@e2e\r\nSEQUENCE:0\r\n"
+        "DTSTART:20991210T100000Z\r\nORGANIZER:mailto:org@local.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:test@local.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"))
+    m.quit()
+    check(save("app-mails", "ACCEPTED", "calendar") == 201, "a third accepted, the app having emailed the organizer")
+    page = s.get(f"{WEB}/invitations").text
+    waiting = re.findall(r"app-(?:yes|no|mails)", page)
+    check(not waiting, f"none waits in valet: {waiting}")
+    check(set(events()) == {"app-yes", "app-mails"} and not any(e["unanswered"] for e in events().values()), f"the declined one is off the calendar: {events()}")
+
+    def told():
+        def got(subject):
+            g = gm_imap("org")
+            try:
+                g.select("INBOX", readonly=True)
+                return len(g.search(None, "SUBJECT", f'"{subject}"')[1][0].split())
+            finally:
+                g.logout()
+        wait(lambda: got("Accepted: app-yes") and got("Declined: app-no"), "the organizer is told of both")
+        check([got("Accepted: app-yes"), got("Declined: app-no"), got("Accepted: app-mails")] == [1, 1, 1], "once each, and not again what the app emailed")
+    return told
 
 
 def stays_logged_in(s):

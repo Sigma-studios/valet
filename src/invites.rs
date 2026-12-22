@@ -2,10 +2,11 @@
 //! calendar (the event's own if it is already there, otherwise
 //! "Invitations"), a CANCEL marks it cancelled. Either can be about one
 //! occurrence of a series (a RECURRENCE-ID and no series): the others stay
-//! as they are. Answering from valet's web
-//! page emails the organizer an iTIP REPLY from the account it came to.
+//! as they are. Answering, from valet's web page or in a calendar app,
+//! emails the organizer an iTIP REPLY from the account it came to.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
@@ -14,7 +15,7 @@ use crate::accounts::{self, Account};
 use crate::calendar::{self, When};
 use crate::ical::{self, Component, Property, mailto};
 use crate::mailstore::{Invite, NewInvite, now};
-use crate::store::name_for_uid;
+use crate::store::{Object, name_for_uid};
 
 pub const CALENDAR: &str = "invitations";
 
@@ -300,23 +301,20 @@ fn set_answer(ev: &mut Component, me: &str, partstat: &str) {
     }
 }
 
-/// Answers invitation `id` (`ACCEPTED`, `TENTATIVE`, `DECLINED`): emails the
-/// organizer, updates the event, and moves it to `calendar` when given. Its
-/// alerts follow `pattern` (`None`: automatic), in the calendar it ends in.
-/// About one occurrence of a series that is there, only that one is
-/// answered (declined: skipped), where the series is.
-pub async fn respond(app: &App, id: i64, partstat: &str, calendar: Option<&str>, pattern: Option<i64>) -> Result<()> {
-    let inv = app.mail.invite(id).context("no such invitation")?;
+/// The address of mine an invitation come to `acc` is for.
+fn invited(app: &App, acc: &Account, ev: &Component) -> String {
+    ev.props.iter().find(|p| p.name == "ATTENDEE" && is_me(app, acc, &p.value)).map(|p| mailto(&p.value)).unwrap_or_else(|| acc.address.clone())
+}
+
+/// Emails the organizer the answer to `inv`, from the account it came to.
+async fn tell(app: &App, inv: &Invite, partstat: &str) -> Result<()> {
+    if inv.organizer.is_empty() {
+        return Ok(());
+    }
     let acc = &app.account(&inv.account).context("account gone")?;
     let cal = ical::parse(&inv.ics)?.pop().context("bad invitation")?;
     let ev = master(&cal).context("no VEVENT")?;
-    let me = ev
-        .props
-        .iter()
-        .find(|p| p.name == "ATTENDEE" && is_me(app, acc, &p.value))
-        .map(|p| mailto(&p.value))
-        .unwrap_or_else(|| acc.address.clone());
-
+    let me = invited(app, acc, ev);
     let mut reply = Component::new("VCALENDAR");
     reply.push("VERSION", "2.0");
     reply.push("PRODID", "-//valet//EN");
@@ -350,9 +348,149 @@ pub async fn respond(app: &App, id: i64, partstat: &str, calendar: Option<&str>,
         date = crate::util::rfc2822(now()),
         mid = uuid::Uuid::new_v4().simple(),
     );
-    if !inv.organizer.is_empty() {
-        accounts::send(acc, &app.mail, &me, std::slice::from_ref(&inv.organizer), message.as_bytes()).await?;
+    accounts::send(acc, &app.mail, &me, std::slice::from_ref(&inv.organizer), message.as_bytes()).await
+}
+
+/// How long an answer given in a calendar app waits for the app's own email
+/// to the organizer before valet sends one: some apps do, most don't.
+const APP_REPLIES: i64 = 30;
+
+fn answer_of(ev: &Component, me: &str) -> Option<String> {
+    let p = ev.props.iter().find(|p| p.name == "ATTENDEE" && mailto(&p.value).eq_ignore_ascii_case(me))?;
+    p.param("PARTSTAT").map(str::to_ascii_uppercase)
+}
+
+/// The answers of mine in an event (or a reply), for the invitations that
+/// came: each one's latest version, my address there, and the answer.
+fn answers<'a>(app: &App, rows: &'a [Invite], cal: &Component) -> Vec<(&'a Invite, String, String)> {
+    let mut found = Vec::new();
+    for ev in cal.children.iter().filter(|c| c.name == "VEVENT") {
+        let key = calendar::occurrence_of(ev).map(When::key).unwrap_or_default();
+        let sequence: i64 = ev.value("SEQUENCE").and_then(|s| s.parse().ok()).unwrap_or(i64::MAX);
+        for p in ev.props.iter().filter(|p| p.name == "ATTENDEE") {
+            let me = mailto(&p.value);
+            let Some(answer) = p.param("PARTSTAT").map(str::to_ascii_uppercase).filter(|a| ["ACCEPTED", "TENTATIVE", "DECLINED"].contains(&a.as_str())) else { continue };
+            let latest = rows
+                .iter()
+                .filter(|r| r.method == "REQUEST" && r.occurrence == key)
+                .filter_map(|r| Some((r, app.account(&r.account)?)))
+                .filter(|(_, acc)| is_me(app, acc, &me))
+                .max_by_key(|(r, acc)| (r.sequence, acc.sends_as(&me), r.id));
+            // One to an earlier version isn't one to the latest.
+            if let Some((inv, _)) = latest.filter(|(r, _)| r.sequence <= sequence) {
+                found.push((inv, me, answer));
+            }
+        }
     }
+    found
+}
+
+/// A calendar app saved the event `o` (`before`: as it was): an answer it
+/// gives to an invitation is one, as if given in valet. The organizer is
+/// told in a moment (see `send_replies`); declined, it leaves the calendar.
+pub fn answered_in_app(app: &App, before: Option<&str>, o: &Object) -> Result<()> {
+    let rows = app.mail.invites_of(&o.uid);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut cal = ical::parse(&o.data)?.pop().context("stored event")?;
+    let before = before.and_then(|b| ical::parse(b).ok()?.pop());
+    let mut skipped = false;
+    for (inv, me, answer) in answers(app, &rows, &cal) {
+        // What it said before: an app saves the event for other changes too.
+        let had = match &before {
+            Some(b) => {
+                let same = |e: &&Component| e.name == "VEVENT" && calendar::occurrence_of(e).map(When::key).unwrap_or_default() == inv.occurrence;
+                b.children.iter().find(same).or_else(|| master(b)).and_then(|e| answer_of(e, &me))
+            }
+            None => rows.iter().filter(|r| r.occurrence == inv.occurrence).max_by_key(|r| (r.response.is_some(), r.sequence, r.id)).and_then(|r| r.response.clone()),
+        };
+        // (Declined before and saved again: off the calendar again.)
+        if had.as_deref() == Some(answer.as_str()) && (answer != "DECLINED" || before.is_some()) {
+            continue;
+        }
+        if inv.response.as_deref() != Some(answer.as_str()) {
+            app.mail.answered(inv.id, &answer, (!inv.organizer.is_empty()).then(|| now() + APP_REPLIES))?;
+            tracing::info!(account = %inv.account, "invitation answered in a calendar app: {answer}");
+        }
+        if answer != "DECLINED" {
+            continue;
+        }
+        match When::from_key(&inv.occurrence).filter(|_| calendar::has_series(&cal)) {
+            Some(w) => skipped |= calendar::skip(&mut cal, w, false),
+            None => {
+                app.store.delete_object(&o.calendar, &o.name)?;
+                return Ok(());
+            }
+        }
+    }
+    if skipped {
+        app.store.put_object(&o.calendar, &o.name, &cal.to_ics(), false).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
+    Ok(())
+}
+
+/// A calendar app emailed its answer to the organizer through valet: valet
+/// has none to send. (The app saves the event itself.)
+pub fn replied_by_app(app: &App, raw: &[u8]) {
+    if !raw.windows(13).any(|w| w.eq_ignore_ascii_case(b"text/calendar")) {
+        return;
+    }
+    for text in calendar_parts(raw) {
+        let Some(cal) = ical::parse(&text).ok().and_then(|mut c| c.pop()) else { continue };
+        let Some(uid) = master(&cal).and_then(|e| e.value("UID")) else { continue };
+        if !cal.value("METHOD").is_some_and(|m| m.eq_ignore_ascii_case("REPLY")) {
+            continue;
+        }
+        for (inv, _, answer) in answers(app, &app.mail.invites_of(uid), &cal) {
+            if let Err(e) = app.mail.answered(inv.id, &answer, None) {
+                tracing::warn!("answer not recorded: {e:#}");
+            }
+        }
+    }
+}
+
+/// Emails the answers given in calendar apps whose time has come. One that
+/// can't go is tried again for a day; then the invitation waits again.
+pub async fn send_replies(app: &App, now: i64) {
+    for (id, answer, since) in app.mail.due_replies(now) {
+        let Some(inv) = app.mail.invite(id) else { continue };
+        let done = match tell(app, &inv, &answer).await {
+            Ok(()) => app.mail.reply_sent(id, &answer),
+            Err(e) => {
+                let given_up = now - since > 86400;
+                tracing::warn!(account = %inv.account, given_up, "answer not sent to the organizer: {e:#}");
+                if given_up { app.mail.unanswer(id) } else { Ok(()) }
+            }
+        };
+        if let Err(e) = done {
+            tracing::warn!("answer not recorded: {e:#}");
+        }
+    }
+}
+
+pub fn watch_replies(app: Arc<App>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            send_replies(&app, now()).await;
+        }
+    });
+}
+
+/// Answers invitation `id` (`ACCEPTED`, `TENTATIVE`, `DECLINED`): emails the
+/// organizer, updates the event, and moves it to `calendar` when given. Its
+/// alerts follow `pattern` (`None`: automatic), in the calendar it ends in.
+/// About one occurrence of a series that is there, only that one is
+/// answered (declined: skipped), where the series is.
+pub async fn respond(app: &App, id: i64, partstat: &str, calendar: Option<&str>, pattern: Option<i64>) -> Result<()> {
+    let inv = app.mail.invite(id).context("no such invitation")?;
+    let acc = &app.account(&inv.account).context("account gone")?;
+    let cal = ical::parse(&inv.ics)?.pop().context("bad invitation")?;
+    let ev = master(&cal).context("no VEVENT")?;
+    let me = invited(app, acc, ev);
+
+    tell(app, &inv, partstat).await?;
 
     // About one occurrence of a series that is there: that one alone.
     if !inv.occurrence.is_empty()
@@ -747,6 +885,80 @@ mod tests {
         mend_series(&app);
         assert_eq!(on(&app), ["6@14", "15@10", "21@10", "27@14"], "with the move only the mail had");
         assert_eq!(app.store.all_objects()[0].calendar, "work");
+    }
+
+    /// The event as a calendar app saves it, answered.
+    fn save(app: &App, calendar: &str, change: impl Fn(String) -> String) {
+        let o = app.store.all_objects().remove(0);
+        app.store.put_object(calendar, &o.name, &change(o.data.clone()), false).unwrap();
+        answered_in_app(app, Some(&o.data), &app.store.object(calendar, &o.name).unwrap()).unwrap();
+    }
+    fn say(answer: &'static str) -> impl Fn(String) -> String {
+        move |ics| ["NEEDS-ACTION", "ACCEPTED", "TENTATIVE", "DECLINED"].iter().fold(ics, |s, a| s.replace(&format!("PARTSTAT={a}"), &format!("PARTSTAT={answer}")))
+    }
+
+    #[tokio::test]
+    async fn an_answer_in_a_calendar_app_is_one() {
+        let (app, acc) = app();
+        let come = |text: &str| handle(&app, &acc, &text.replace("SUMMARY", "ORGANIZER:mailto:o@x.fr\r\nSUMMARY"), "").unwrap();
+        let waiting = || open(&app, &app.mail.invites()).len();
+        let due = || app.mail.due_replies(now() + APP_REPLIES).into_iter().map(|(_, a, _)| a).collect::<Vec<_>>();
+        come(&series(0));
+        save(&app, CALENDAR, |s| s.replace("Review", "Review (room 2)"));
+        assert_eq!((waiting(), due().len()), (1, 0), "saved for something else");
+
+        // Accepted, into a calendar of mine: the organizer told a little later.
+        save(&app, "work", say("ACCEPTED"));
+        assert_eq!((waiting(), app.store.all_objects().len()), (0, 1));
+        assert!(app.mail.due_replies(now()).is_empty(), "the app may email it itself");
+        assert_eq!(due(), ["ACCEPTED"]);
+        assert!(due().is_empty(), "not twice at once");
+        app.mail.reply_sent(row(&app, None), "ACCEPTED").unwrap();
+        save(&app, "work", |s| s.replace("room 2", "room 3"));
+        assert_eq!(app.mail.due_replies(now() + 9999).len(), 0, "the same answer isn't told again");
+
+        // One moved: it alone waits, and is answered; then declined after all.
+        come(&moved(13, 15));
+        assert_eq!(waiting(), 1);
+        save(&app, "work", say("TENTATIVE"));
+        assert_eq!((waiting(), due()), (0, vec!["TENTATIVE".to_string(); 2]));
+        let only = |ics: String| {
+            let at = ics.rfind("PARTSTAT=TENTATIVE").unwrap();
+            format!("{}PARTSTAT=DECLINED{}", &ics[..at], &ics[at + 18..])
+        };
+        save(&app, "work", only);
+        assert_eq!((on(&app), off(&app)), (vec!["6@14".to_string(), "20@14".into(), "27@14".into()], vec!["15@10 skipped".to_string()]));
+        assert_eq!(due(), ["DECLINED"]);
+
+        // A new version is to be answered again: the old answer, saved late, isn't one.
+        come(&series(2));
+        save(&app, "work", |s| say("ACCEPTED")(s).replace("SEQUENCE:2", "SEQUENCE:0"));
+        assert_eq!((waiting(), due().len()), (1, 0));
+        save(&app, "work", |s| say("DECLINED")(s).replace("SEQUENCE:0", "SEQUENCE:2"));
+        assert_eq!((waiting(), app.store.all_objects().len()), (0, 0), "declined: off the calendar");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cant_be_told_waits_again() {
+        let (app, acc) = app();
+        let text = series(0).replace("SUMMARY", "ORGANIZER:mailto:o@x.fr\r\nSUMMARY");
+        handle(&app, &acc, &text, "").unwrap();
+        // Emailed by the app itself: nothing to send, before or after it saves the event.
+        let mail = |answer: &'static str| format!("Content-Type: text/calendar; method=REPLY\r\n\r\n{}", say(answer)(text.replace("METHOD:REQUEST", "METHOD:REPLY")));
+        replied_by_app(&app, mail("ACCEPTED").as_bytes());
+        save(&app, "work", say("ACCEPTED"));
+        assert!(app.mail.due_replies(now() + 9999).is_empty() && open(&app, &app.mail.invites()).is_empty());
+        save(&app, "work", say("TENTATIVE"));
+        replied_by_app(&app, mail("TENTATIVE").as_bytes());
+        assert!(app.mail.due_replies(now() + 9999).is_empty());
+
+        // The server is out of reach: tried again, for a day.
+        save(&app, "work", say("ACCEPTED"));
+        send_replies(&app, now() + 60).await;
+        assert!(open(&app, &app.mail.invites()).is_empty());
+        send_replies(&app, now() + 2 * 86400).await;
+        assert_eq!(open(&app, &app.mail.invites()).len(), 1);
+        assert!(app.mail.due_replies(now() + 9 * 86400).is_empty());
     }
 
     #[test]

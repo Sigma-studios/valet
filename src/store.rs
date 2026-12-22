@@ -189,6 +189,11 @@ fn parse_object(text: &str) -> Result<Parsed, PutError> {
     Ok(Parsed { cal, uid })
 }
 
+/// The UID of the event in `text`, when it can be stored.
+pub fn uid_of(text: &str) -> Option<String> {
+    parse_object(text).ok().map(|p| p.uid)
+}
+
 /// The event to show for an object: the one without RECURRENCE-ID if any.
 fn master(cal: &Component) -> Option<&Component> {
     let mut events = cal.children.iter().filter(|c| c.name == "VEVENT");

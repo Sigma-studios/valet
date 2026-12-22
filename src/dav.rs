@@ -526,8 +526,16 @@ impl Dav<'_> {
         if self.preconditions_fail(current.as_ref().map(|o| o.etag.as_str())) {
             return status(StatusCode::PRECONDITION_FAILED);
         }
+        // Elsewhere, when an app moves it: an invitation, into a calendar of its own.
+        let uid = current.as_ref().map(|o| o.uid.clone()).or_else(|| crate::store::uid_of(body));
+        let before = current.or_else(|| self.app.store.find_uid(&uid?));
         match self.app.store.put_object(cal, name, body, false) {
             Ok(put) => {
+                if let Some(o) = self.app.store.object(cal, name)
+                    && let Err(e) = crate::invites::answered_in_app(&self.app, before.as_ref().map(|b| b.data.as_str()), &o)
+                {
+                    tracing::warn!(%cal, %name, "answer to an invitation not read: {e:#}");
+                }
                 let mut r = Response::builder().status(if put.created { StatusCode::CREATED } else { StatusCode::NO_CONTENT });
                 // RFC 4791 5.3.4: no ETag when what is stored differs from what was sent.
                 if !put.rewritten {

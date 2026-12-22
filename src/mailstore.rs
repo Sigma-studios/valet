@@ -258,11 +258,13 @@ CREATE TABLE IF NOT EXISTS tree (
 CREATE TABLE IF NOT EXISTS tree_members (node INTEGER NOT NULL, member INTEGER NOT NULL, PRIMARY KEY (node, member));
 CREATE INDEX IF NOT EXISTS tree_members_member ON tree_members (member);
 -- `occurrence`: the one occurrence of a series it is about (its start there,
--- as calendar::When::key has it), empty for the event itself.
+-- as calendar::When::key has it), empty for the event itself. Answered in a
+-- calendar app at `answered`, the organizer is to be told at `reply_due`.
 CREATE TABLE IF NOT EXISTS invites (
     id INTEGER PRIMARY KEY, account TEXT NOT NULL, uid TEXT NOT NULL, method TEXT NOT NULL, sequence INTEGER NOT NULL,
     summary TEXT NOT NULL, organizer TEXT NOT NULL, dtstart TEXT NOT NULL, ics TEXT NOT NULL,
     response TEXT, received INTEGER NOT NULL, message TEXT NOT NULL DEFAULT '', occurrence TEXT NOT NULL DEFAULT '',
+    reply_due INTEGER, answered INTEGER,
     UNIQUE (account, uid, occurrence, method, sequence));
 CREATE TABLE IF NOT EXISTS arrivals (seq INTEGER PRIMARY KEY AUTOINCREMENT, message INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, sender TEXT NOT NULL UNIQUE, node INTEGER);
@@ -510,6 +512,8 @@ impl MailStore {
             // again; what becomes of a message changed on its way.
             for (table, column, decl) in [
                 ("invites", "message", "TEXT NOT NULL DEFAULT ''"),
+                ("invites", "reply_due", "INTEGER"),
+                ("invites", "answered", "INTEGER"),
                 ("blobs", "atts", "INTEGER"),
                 ("blobs", "att_bytes", "INTEGER"),
                 ("blobs", "removed", "INTEGER"),
@@ -1863,7 +1867,39 @@ impl MailStore {
     }
 
     pub fn set_invite_response(&self, id: i64, response: &str) -> Result<()> {
-        self.db().execute("UPDATE invites SET response = ?2 WHERE id = ?1", params![id, response])?;
+        self.db().execute("UPDATE invites SET response = ?2, reply_due = NULL WHERE id = ?1", params![id, response])?;
+        Ok(())
+    }
+
+    /// Answered in a calendar app: the organizer is to be told at `due`
+    /// (`None`: needn't be).
+    pub fn answered(&self, id: i64, response: &str, due: Option<i64>) -> Result<()> {
+        self.db().execute("UPDATE invites SET response = ?2, reply_due = ?3, answered = ?4 WHERE id = ?1", params![id, response, due, now()])?;
+        Ok(())
+    }
+
+    /// The answers whose organizer is to be told by `now`: (id, answer, when
+    /// it was given). Each comes again in ten minutes unless `reply_sent`.
+    pub fn due_replies(&self, now: i64) -> Vec<(i64, String, i64)> {
+        let c = self.db();
+        let due = c
+            .prepare("UPDATE invites SET reply_due = ?1 + 600 WHERE reply_due <= ?1 AND response IS NOT NULL RETURNING id, response, COALESCE(answered, ?1)")
+            .and_then(|mut st| st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect());
+        due.unwrap_or_else(|e| {
+            tracing::warn!("answers to send not read: {e}");
+            vec![]
+        })
+    }
+
+    /// The organizer knows of `response` (another given meanwhile is still to be told).
+    pub fn reply_sent(&self, id: i64, response: &str) -> Result<()> {
+        self.db().execute("UPDATE invites SET reply_due = NULL WHERE id = ?1 AND response = ?2", params![id, response])?;
+        Ok(())
+    }
+
+    /// The organizer couldn't be told: the invitation waits for an answer again.
+    pub fn unanswer(&self, id: i64) -> Result<()> {
+        self.db().execute("UPDATE invites SET response = NULL, reply_due = NULL WHERE id = ?1", [id])?;
         Ok(())
     }
 

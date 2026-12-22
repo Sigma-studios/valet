@@ -263,6 +263,7 @@ async fn main() -> Result<()> {
         invites::find_mails(&finding);
         invites::mend_series(&finding);
     });
+    invites::watch_replies(app.clone());
     web::watch_storage(app.clone());
     let compacting = app.clone();
     tokio::task::spawn_blocking(move || {

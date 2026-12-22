@@ -34,7 +34,10 @@ the native apps of every device.
   that one only; it is answered by itself.
   *Ignore* takes one off the calendar without telling the organizer; its
   later versions (the event moved), and the same invitation come to another
-  of your accounts, stay ignored.
+  of your accounts, stay ignored. Accepted or declined in a calendar app instead
+  (on the phone), it is answered too: valet emails the organizer half a minute
+  later, unless the app did so through valet. If that can't be sent for a day,
+  the invitation waits again.
 
 - **Webmail** on valet's own site, from any browser: your tree of folders
   (and every account's own folders), search as you type (each word as the
@@ -463,8 +466,8 @@ DELETE with ETags, and the `calendar-query`, `calendar-multiget` and
 the settings), and `calendar-data` an `expand` (RFC 4791 9.6.5: each
 occurrence on its own, with its RECURRENCE-ID, times in UTC); other filters
 (on properties, text) are not applied, so the answer may hold more. Calendars hold events only (no tasks). There is no
-server-side scheduling: apps send invitation replies by email, as they do
-without it.
+server-side scheduling (RFC 6638), but an invitation answered in an app is
+answered for good: see Invitations, above.
 
 ## Developing
 
